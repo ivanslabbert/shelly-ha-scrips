@@ -26,7 +26,7 @@ One folder per script, named for the script. Each folder is self-contained:
 | IP | Device | Script | Role |
 |---|---|---|---|
 | .21 | EM Gen3 | — (solar-diverter disabled) | Grid CT `em1:0`, polled over HTTP by the others |
-| .22 | 1 Mini Gen3 | geyser-controller | Flat geyser 3 kW on/off, blind; **takes surplus first** |
+| .22 | 1 Mini Gen3 | geyser-controller | Flat geyser 3 kW on/off, blind; solar only (**takes surplus first**), one afternoon top-up if short, never at night |
 | .23 | Dimmer 0/1-10V PM Gen3 | house-diverter | 0-10 V → regulator for house geysers 1+2 (2 kW each); DS18B20 on geyser 1 outlet |
 | .24 | 1 Mini Gen3 | — | Geyser 2 contactor, commanded by house-diverter |
 

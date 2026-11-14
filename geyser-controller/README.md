@@ -1,9 +1,9 @@
 # geyser-controller
 
 Solar-surplus **on/off control for a geyser**, running on a Shelly 1 Mini Gen 3. It heats the
-geyser from spare solar while still guaranteeing usable hot water at key times: a midday top-up
-for the washing machine, and an afternoon catch-up so there's hot water for evening/morning
-showers without ever heating from the grid overnight.
+geyser **only from solar** during the day. If the sun wasn't enough, it does **one afternoon
+heat-up** from the grid, giving enough hot water for the evening and the next morning. It never
+heats from the grid at night.
 
 Configured here for the **flat geyser** (3 kW, Shelly 1 Mini Gen3 at .22). It runs **blind** (the
 input can't read the thermostat) and takes solar surplus **before** the house regulator
@@ -13,11 +13,11 @@ thresholds.
 
 ## What it does
 
-On a fixed interval it reads the geyser **thermostat** (wired to a local input), fetches **grid
-power** from a remote Shelly EM Gen3 over HTTP, and switches the geyser relay on or off. ON and
-OFF use different thresholds (export to turn on, import to turn off), so between them the relay
-**holds** — that deadband, plus power smoothing and a minimum on/off dwell, stops the ~3 kW load
-chattering when turning it on eats the very surplus that triggered it.
+Every 10 s it fetches **grid power** from a remote Shelly EM Gen3, and the house diverter's
+current power, over HTTP, then switches the geyser relay. Solar ON and OFF use different
+thresholds (2 kW available to turn on, more than 1 kW import to shed). Between them the relay
+**holds**. That deadband, plus a debounce and a minimum on/off dwell, stops the 3 kW load
+chattering when turning it on uses up the very surplus that triggered it.
 
 ## Wiring
 
@@ -30,29 +30,21 @@ chattering when turning it on eats the very surplus that triggered it.
 
 ## Switching rules
 
-**Switch ON** — the geyser is demanding heat **and** any of:
+| Rule | When | Relay |
+|---|---|---|
+| **Solar** | Daylight (`daylight`, 06:00–19:30), **available surplus ≥ `power.solarOnKw` (2 kW)**. Available = grid export + house diverter `kw`. | ON. Holds while import ≤ `power.importCapKw` (1 kW); sheds after `importCapDebounceTicks` above it. |
+| **One cycle** | From 15:00 to 22:00 (`cycle`), if relay on-time today is below `reachedOnMin` (90 min ≈ 4.5 kWh) | ON from the grid, ignoring the import cap, until on-time reaches `reachedOnMin`. Then OFF. |
+| **Night / otherwise** | Anything else | OFF. No grid heating at night. |
+| **No clock** | No NTP (e.g. internet down after an outage) | ON, like a plain thermostat geyser, so it can't lock off. |
+| **No demand** | Thermostat mode only (`thermostat: true`), input OFF | OFF immediately. |
 
-| Condition | Purpose |
-|-----------|---------|
-| available ≥ `power.onExportAnytime` (2 kW) | Strong surplus — use it any time. *Available = grid export + house diverter `kw`.* |
-| after 10:00 **and** exported ≥ `power.onExportAfter10` (1 kW) | Mid-morning, less surplus is enough (washing-machine window). |
-| after 11:00 | Unconditional top-up so the washing machine never runs cold. *Yields to the import cap below.* |
-| after 15:00 **and** not yet hot today | Last-resort catch-up so there's hot water for the evening/morning. *Overrides the import cap.* |
+Precedence each tick: no demand → off; else **cycle** → on; else **no clock** → on; else night or
+grid unknown → off; else import cap → off; else solar → on; else hold if it's already on *for
+solar*; else off.
 
-**Switch OFF** — any of:
-
-| Condition | Purpose |
-|-----------|---------|
-| not demanding heat | Tank satisfied — always wins, switches off immediately. |
-| before 10:00 **and** imported > `power.importCapBefore10` (2 kW) | Don't pile load onto the grid early. |
-| after 10:00 **and** imported > `power.importCapAfter10` (3 kW) | Looser cap once the sun is up. |
-
-Precedence each tick: **satisfied tank** → off (thermostat mode only); else **after-15:00 last
-resort** or **no clock** → on (beats the import cap); else **import cap** → off; else an **ON**
-rule → on; else **hold**. With no clock (e.g. internet down after an outage) the geyser behaves like
-a plain thermostat geyser, so it can't lock off. The import cap is skipped in that case because it
-would otherwise cycle the relay every dwell period. The import cap is debounced (`importCapDebounceTicks`) so a brief spike from
-another load doesn't shed heat.
+On-time counts while the relay is on, even if the thermostat has opened. A tank that solar has
+already filled therefore counts as heated, and the cycle doesn't run. Two people use roughly
+100–150 L a day, so one 90-minute top-up on 3 kW is plenty. Adjust `reachedOnMin` if needed.
 
 ## Persistence & startup
 
@@ -83,11 +75,9 @@ knobs to set for your install:
 
 | `power.*` key | Meaning |
 |---------------|---------|
-| `geyserKw` | Your geyser element rating (kW). Set the ON export thresholds at or below this so a turn-on can be soaked up by solar; keep `importCap + onExport ≥ geyserKw` or the relay will cycle (the script warns at startup if not). |
-| `onExportAnytime` | Export ≥ this → heat at any time of day. |
-| `onExportAfter10` | Export ≥ this → heat after 10:00 (washing window). |
-| `importCapBefore10` | Import > this before 10:00 → switch off. |
-| `importCapAfter10` | Import > this after 10:00 → switch off. |
+| `geyserKw` | Element rating (kW). Keep `importCapKw + solarOnKw ≥ geyserKw`, or the relay will cycle (the script warns at startup). |
+| `solarOnKw` | Available surplus ≥ this, in daylight → heat from solar. |
+| `importCapKw` | While solar heating, import > this (debounced) → shed. |
 
 The rest:
 
@@ -98,7 +88,7 @@ The rest:
 | `em.scale` | `act_power` sign multiplier; set `-1` if your CT reads reversed. |
 | `em.smoothAlpha` | EMA factor for grid power (0–1; higher follows faster). |
 | `gridMaxAgeMs` | A grid reading older than this is treated as **unknown**. |
-| `t10`, `t11`, `t15`, `resetHour` | Times (local minutes-of-day; reset is an hour). |
+| `daylight`, `cycle`, `resetHour` | Solar window, afternoon-cycle window (local minutes of day), and the hour the daily on-time resets. |
 | `switchId`, `inputId` | Component ids on this device. |
 | `sampleMs`, `startupDelayMs`, `minDwellMs` | Loop interval, boot guard, anti-chatter dwell. |
 | `importCapDebounceTicks` | Ticks the import cap must hold before shedding. |
@@ -114,13 +104,14 @@ The rest:
 | Controller | Shelly 1 Mini Gen 3; `switch:0` → geyser element, `input:0` → thermostat |
 | Meter | Remote Shelly EM Gen3, grid CT on `em1:0` |
 | Element | ~3 kW (`power.geyserKw`) |
-| Goal | Heat from solar surplus; hot water for the washing machine from ~10:00; ensure evening/morning shower water without overnight grid heating |
+| Goal | 2 people. Heat from solar only; one afternoon top-up if the sun wasn't enough; never heat from the grid at night. |
 
-**Adapting it for your own geyser:** set `power.geyserKw` to your element rating, then the export
-ON thresholds (how much surplus before heating) and the import OFF caps (how much grid draw before
-backing off) — all in the one `power` block. Keep `importCap + onExport ≥ geyserKw` so the relay
-doesn't cycle; the script logs a warning at startup if your thresholds are too tight for the
-element.
+**Adapting it for your own geyser:**
+- Set `power.geyserKw` to your element rating.
+- Set `solarOnKw`, the surplus needed to start, and `importCapKw`, the grid draw tolerated while solar
+  heating.
+- Set `reachedOnMin` for your household's daily hot water.
+- Keep `importCapKw + solarOnKw ≥ geyserKw`.
 
 ## Install
 
@@ -135,11 +126,10 @@ element.
 
 - **Check the sign** (`debug: true`): while exporting, the log's `gridW` should be **negative**.
   If it's positive while you're exporting, set `CONFIG.em.scale = -1`.
-- **Watch the log** — each tick prints `demand / gridW / m / reached / gridFresh / capOff /
-  lastResort → ON|OFF`. Set `debug: false` once you're happy.
-- **EM unreachable** is safe: a stale/dead meter is treated as *unknown*, so the export ON terms
-  and the import cap both stand down and the geyser falls back to schedule-only heating
-  (after-11:00 / after-15:00 + demand).
+- **Watch the log**: each tick prints `gridW / houseKw / onMin / faults / m / reached / gridFresh /
+  capOff → ON <reason> | OFF`. Set `debug: false` once you're happy.
+- **EM unreachable** is safe. A stale or dead meter is treated as *unknown*, so solar heating stands
+  down, but the afternoon cycle still runs and guarantees hot water.
 
 ## Tests
 
@@ -154,10 +144,11 @@ npm test
 — a method-dispatching `Shelly.call` (HTTP.GET / KVS / Switch.Set), a component-status map, and an
 injectable clock. The suite covers:
 
-- **Decision ladder** — every ON/OFF rule, the export/import thresholds and time boundaries, and
-  the grid-unknown / time-unknown fallbacks (tested as pure functions).
-- **Precedence & hold** — last-resort beats the import cap, satisfied-tank wins, deadband holds,
-  import-cap debounce, no-redundant-switching, and minimum-dwell / force-bypass.
+- **Policy:** solar threshold, daylight window, hold only for solar, the debounced import cap, the
+  cycle window and top-up target, no heating at night, the no-clock fallback, and grid-unknown
+  behaviour (tested as pure functions).
+- **tick() scenarios:** a sunny day (on, hold, shed), a cloudy day (one cycle, then off), the evening
+  (off), no redundant switching, minimum dwell and force-bypass.
 - **Persistence & boot** — daily reset, write-on-change, the 30 s startup guard, and KVS
   missing / corrupt / existing values.
 - **Async grid fetch** — JSON parsing, transport / non-200 / bad-JSON / null handling, CT-sign

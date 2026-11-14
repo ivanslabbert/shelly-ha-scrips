@@ -12,23 +12,16 @@
 // soaking up; that counts as available surplus here (export + houseKw), so this
 // geyser takes surplus FIRST and the house regulator backs off.
 //
-// Unknown time (no NTP after an outage) -> heats like a plain thermostat geyser
-// (import cap suspended), so it can never lock off. Faults surface on virtual
-// components (boolean fault flag, text fault codes, number heating minutes).
-//
-// Switch ON  (geyser demanding heat AND any of):
-//   - exported power >= 2 kW                    (strong surplus, any time)
-//   - after 10:00 AND exported >= 1 kW          (washing-machine window)
-//   - after 11:00                               (unconditional top-up; yields to import cap)
-//   - after 15:00 AND tank not yet hot today    (evening/morning guarantee; beats import cap)
-// Switch OFF (any of):
-//   - not demanding heat                        (always wins; immediate)
-//   - before 10:00 AND imported > 2 kW          (import cap)
-//   - after  10:00 AND imported > 3 kW          (import cap)
-// The 15:00 "never hot today" case overrides the import cap; a satisfied tank
-// always wins. ON/OFF use different thresholds (export vs import), so between them
-// the relay HOLDS — that deadband, plus power smoothing and a minimum on/off dwell,
-// stops the ~3 kW load chattering when it eats its own trigger surplus.
+// Policy (2 people: one full heat-up a day is plenty):
+//   SOLAR   in daylight (06:00-19:30), ON when available surplus >= 2 kW; stays
+//           ON while import <= 1 kW, sheds (debounced) when the sun fades.
+//   CYCLE   from 15:00, if solar heating today is short of reachedOnMin of relay
+//           on-time, ONE grid heat-up tops it up to reachedOnMin, then OFF
+//           (window ends 22:00).
+//   OFF     otherwise — including all night.
+//   NO CLOCK (no NTP after an outage): heats like a plain thermostat geyser
+//           (import cap suspended) so it can never lock off.
+// Faults surface on virtual components (boolean flag, text codes, minutes today).
 //
 // SETUP (do these once, before running):
 //   1. On THIS device (Shelly 1 Mini Gen 3):
@@ -67,28 +60,24 @@ let CONFIG = {
   // false = blind: input:0 can't read the thermostat. Demand is assumed and
   // "reached temperature today" = relay on for reachedOnMin since resetHour.
   thermostat: false,
-  reachedOnMin: 90,      // ~4.5 kWh on a 3 kW element
+  reachedOnMin: 90,      // relay minutes = "hot enough today" (~4.5 kWh); the
+                         // afternoon cycle tops up to this
   onTimeSaveMs: 600000,  // persist the on-time at most every 10 min while on
 
-  // ---- POWER SETTINGS (kW) — the main knobs; set these for your install ---
-  // Everything here is in kW. "Export" = solar surplus (grid running backwards);
-  // "import" = power pulled from the grid. The geyser heats from surplus and
-  // backs off when you'd import too much. Set the ON export thresholds at or
-  // below your element rating so a turn-on can actually be soaked up by solar,
-  // and keep (importCap + onExport) >= geyserKw so it doesn't immediately cycle.
+  // ---- POWER SETTINGS (kW) -------------------------------------------------
+  // "Available" surplus = grid export + what the house diverter is soaking up.
+  // Keep (importCapKw + solarOnKw) >= geyserKw so a turn-on doesn't immediately
+  // trip the cap (the script warns at startup otherwise).
   power: {
-    geyserKw: 3.0,          // your geyser element rating (kW)
-    onExportAnytime: 2.0,   // export >= this  -> heat at any time of day
-    onExportAfter10: 1.0,   // export >= this  -> heat after 10:00 (washing window)
-    importCapBefore10: 2.0, // import >  this  before 10:00 -> switch off
-    importCapAfter10: 3.0,  // import >  this  after  10:00 -> switch off
+    geyserKw: 3.0,    // element rating
+    solarOnKw: 2.0,   // available surplus >= this -> heat from solar
+    importCapKw: 1.0, // while solar heating, import > this -> shed (debounced)
   },
 
-  // ---- Time of day, local minutes-of-day ---------------------------------
-  t10: 600,   // 10:00
-  t11: 660,   // 11:00
-  t15: 900,   // 15:00
-  resetHour: 4, // local hour at which the "reached temp today" flag resets
+  // ---- Time windows (local minutes of day) --------------------------------
+  daylight: { fromMin: 360, untilMin: 1170 }, // 06:00-19:30: solar heating allowed
+  cycle: { fromMin: 900, untilMin: 1320 },    // 15:00-22:00: one grid heat-up if short
+  resetHour: 4, // local hour at which the daily on-time / "reached" flag resets
 
   // ---- Components on this device -----------------------------------------
   switchId: 0, // geyser relay
@@ -142,6 +131,7 @@ let state = {
   nowMs: 0,
   lastSwitchMs: -100000000, // far past so the first switch is never dwell-blocked
   importCapStreak: 0,
+  onReason: "",      // why the relay is on: solar | cycle | noclock
 
   // house diverter
   houseKw: 0.0,
@@ -201,37 +191,44 @@ function computeKW(gridW, houseKw) {
   return { kWimport: imp, kWexport: avail > 0 ? avail : 0.0 };
 }
 
-// True when an ON rule fires. ctx: {demand, kWimport, kWexport, minOfDay,
-// reachedTemp, timeFresh, gridFresh}.
-function decideOn(ctx) {
-  if (!ctx.demand) return false;
-  // Export-driven terms need a usable grid reading.
-  if (ctx.gridFresh) {
-    if (ctx.kWexport >= CONFIG.power.onExportAnytime) return true;
-    if (ctx.timeFresh && ctx.minOfDay >= CONFIG.t10 &&
-        ctx.kWexport >= CONFIG.power.onExportAfter10) return true;
-  }
-  // Time-driven terms need a usable clock.
-  if (ctx.timeFresh) {
-    if (ctx.minOfDay >= CONFIG.t11) return true;
-    if (ctx.minOfDay >= CONFIG.t15 && !ctx.reachedTemp) return true;
-  }
-  return false;
+function inWindow(m, from, until) {
+  if (from <= until) return m >= from && m < until;
+  return m >= from || m < until;
 }
 
-// True when the import cap says shed (instantaneous; debounce is applied in tick).
-// Excludes the "not demanding" case — tick handles that as an immediate OFF.
+// ctx: {demand, kWimport, kWexport, minOfDay, reachedTemp, timeFresh, gridFresh}
+
+function inDaylight(ctx) {
+  return ctx.timeFresh && inWindow(ctx.minOfDay, CONFIG.daylight.fromMin, CONFIG.daylight.untilMin);
+}
+
+// Solar ON: enough available surplus, in daylight, with a usable grid reading.
+function decideOn(ctx) {
+  return ctx.demand && ctx.gridFresh && inDaylight(ctx) &&
+    ctx.kWexport >= CONFIG.power.solarOnKw;
+}
+
+// Import cap (instantaneous; debounced in tick).
 function decideOff(ctx) {
-  if (!ctx.gridFresh) return false; // can't measure import -> can't enforce the cap
-  let cap;
-  if (!ctx.timeFresh) {
-    cap = CONFIG.power.importCapBefore10; // unknown time -> use the stricter cap
-  } else if (ctx.minOfDay < CONFIG.t10) {
-    cap = CONFIG.power.importCapBefore10;
-  } else {
-    cap = CONFIG.power.importCapAfter10;
-  }
-  return ctx.kWimport > cap;
+  return ctx.gridFresh && ctx.kWimport > CONFIG.power.importCapKw;
+}
+
+// The one afternoon grid heat-up: wanted while today's on-time is short.
+function cycleWanted(ctx) {
+  return ctx.demand && ctx.timeFresh && !ctx.reachedTemp &&
+    inWindow(ctx.minOfDay, CONFIG.cycle.fromMin, CONFIG.cycle.untilMin);
+}
+
+// Full decision. Returns {on, force, reason}; capOff = debounced import cap.
+function decide(ctx, capOff, relayOn, onReason) {
+  if (!ctx.demand) return { on: false, force: true, reason: "" };   // satisfied tank
+  if (cycleWanted(ctx)) return { on: true, force: false, reason: "cycle" };
+  if (!ctx.timeFresh) return { on: true, force: false, reason: "noclock" };
+  if (!inDaylight(ctx) || !ctx.gridFresh) return { on: false, force: false, reason: "" };
+  if (capOff) return { on: false, force: false, reason: "" };
+  if (decideOn(ctx)) return { on: true, force: false, reason: "solar" };
+  if (relayOn && onReason === "solar") return { on: true, force: false, reason: "solar" }; // hold
+  return { on: false, force: false, reason: "" };
 }
 
 // ---- Readers --------------------------------------------------------------
@@ -559,26 +556,10 @@ function tick() {
   }
   let importCapOff = state.importCapStreak >= CONFIG.importCapDebounceTicks;
 
-  let lastResort = ctx.demand && ctx.timeFresh &&
-    ctx.minOfDay >= CONFIG.t15 && !ctx.reachedTemp;
-  // No clock (e.g. internet down after an outage): behave like a plain
-  // thermostat geyser so it can never lock off. The import cap is skipped,
-  // since it would otherwise cycle the relay every dwell period.
-  let noClock = ctx.demand && !ctx.timeFresh;
-
-  let desired;
-  let force = false;
-  if (!ctx.demand) {
-    desired = false; force = true;        // satisfied tank -> off now, bypass dwell
-  } else if (lastResort || noClock) {
-    desired = true;                       // evening guarantee / no clock, overrides import cap
-  } else if (importCapOff) {
-    desired = false;                      // importing too much -> shed
-  } else if (decideOn(ctx)) {
-    desired = true;
-  } else {
-    desired = state.relayOn;              // HOLD (deadband / no active trigger)
-  }
+  let d = decide(ctx, importCapOff, state.relayOn, state.onReason);
+  let desired = d.on;
+  let force = d.force;
+  state.onReason = d.on ? d.reason : "";
 
   setRelay(desired, force);
 
@@ -595,7 +576,7 @@ function tick() {
       " f=" + state.faultText +
       " m=" + ctx.minOfDay + " reached=" + ctx.reachedTemp +
       " gridFresh=" + ctx.gridFresh + " capOff=" + importCapOff +
-      " lastResort=" + lastResort + " -> " + (desired ? "ON" : "OFF"));
+      " -> " + (desired ? "ON " + state.onReason : "OFF"));
   }
 }
 
@@ -610,10 +591,10 @@ function onStartupElapsed() {
 // can widen the thresholds for their element size.
 function checkConfig() {
   let p = CONFIG.power;
-  let deadband = p.importCapAfter10 + p.onExportAfter10;
+  let deadband = p.importCapKw + p.solarOnKw;
   if (p.geyserKw > deadband) {
     log("WARN: geyserKw " + p.geyserKw + " kW exceeds the surplus deadband " +
-      deadband + " kW (importCapAfter10 + onExportAfter10) — expect on/off cycling.");
+      deadband + " kW (importCapKw + solarOnKw) — expect on/off cycling.");
   }
 }
 

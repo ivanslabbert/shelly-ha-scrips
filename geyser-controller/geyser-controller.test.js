@@ -57,265 +57,205 @@ function seedGrid(h, watts) {
 }
 
 // ===========================================================================
-//  Pure ON logic
+//  Policy: solar in daylight, one afternoon cycle if short, otherwise off
 // ===========================================================================
 
-test("export >= 2 kW heats at any time", function () {
+function dec(h, over, capOff, relayOn, onReason) {
+  return h.decide(ctx(over), !!capOff, !!relayOn, onReason || "");
+}
+
+test("solar: >= 2 kW available in daylight turns on", function () {
   const h = fresh();
-  assert.equal(h.decideOn(ctx({ minOfDay: 0, kWexport: 2 })), true);
-  assert.equal(h.decideOn(ctx({ minOfDay: 360, kWexport: 5 })), true);
+  assert.deepEqual(dec(h, { minOfDay: 600, kWexport: 2.0 }), { on: true, force: false, reason: "solar" });
+  assert.equal(dec(h, { minOfDay: 360, kWexport: 2.5 }).on, true, "06:00 is daylight");
 });
 
-test("export 1.5 kW before 10:00 does not heat", function () {
+test("solar: below 2 kW available does not turn on", function () {
   const h = fresh();
-  assert.equal(h.decideOn(ctx({ minOfDay: 540, kWexport: 1.5 })), false);
+  assert.equal(dec(h, { minOfDay: 600, kWexport: 1.9 }).on, false);
 });
 
-test("export 1 kW after 10:00 heats", function () {
+test("solar: no heating outside daylight, even with surplus", function () {
   const h = fresh();
-  assert.equal(h.decideOn(ctx({ minOfDay: 600, kWexport: 1.0 })), true);
+  assert.equal(dec(h, { minOfDay: 359, kWexport: 3, reachedTemp: true }).on, false);
+  assert.equal(dec(h, { minOfDay: 1170, kWexport: 3, reachedTemp: true }).on, false, "19:30 is night");
+  assert.equal(dec(h, { minOfDay: 1170, kWexport: 3, reachedTemp: true }, false, true, "solar").on, false,
+    "no hold at night");
 });
 
-test("export 1 kW before 10:00 does not heat (needs 2 kW)", function () {
+test("solar: holds while on for solar, sheds on the debounced import cap", function () {
   const h = fresh();
-  assert.equal(h.decideOn(ctx({ minOfDay: 540, kWexport: 1.0 })), false);
+  assert.equal(dec(h, { minOfDay: 700, kWexport: 0.5 }, false, true, "solar").on, true, "hold");
+  assert.equal(dec(h, { minOfDay: 700, kWexport: 0 }, true, true, "solar").on, false, "cap sheds");
+  assert.equal(dec(h, { minOfDay: 700, kWexport: 0.5 }, false, true, "").on, false, "no hold without solar reason");
 });
 
-test("after 11:00 heats unconditionally (no surplus)", function () {
+test("solar: grid unknown -> off (can't see the sun)", function () {
   const h = fresh();
-  assert.equal(h.decideOn(ctx({ minOfDay: 660, kWexport: 0 })), true);
+  assert.equal(dec(h, { minOfDay: 700, gridFresh: false, kWexport: 5 }, false, true, "solar").on, false);
 });
 
-test("after 15:00 and not yet hot heats with no surplus", function () {
+test("import cap: > 1 kW (strict) while gridFresh", function () {
   const h = fresh();
-  assert.equal(
-    h.decideOn(ctx({ minOfDay: 960, kWexport: 0, reachedTemp: false })),
-    true
-  );
+  assert.equal(h.decideOff(ctx({ kWimport: 1.0 })), false);
+  assert.equal(h.decideOff(ctx({ kWimport: 1.01 })), true);
+  assert.equal(h.decideOff(ctx({ kWimport: 5, gridFresh: false })), false);
 });
 
-test("no demand never heats", function () {
+test("cycle: from 15:00 until 22:00 when today's on-time is short", function () {
   const h = fresh();
-  assert.equal(
-    h.decideOn(ctx({ demand: false, kWexport: 5, minOfDay: 700 })),
-    false
-  );
+  assert.equal(dec(h, { minOfDay: 899 }).on, false);
+  assert.deepEqual(dec(h, { minOfDay: 900 }), { on: true, force: false, reason: "cycle" });
+  assert.equal(dec(h, { minOfDay: 1319 }).on, true);
+  assert.equal(dec(h, { minOfDay: 1320 }).on, false, "window closed at 22:00");
 });
 
-test("grid unknown: export terms cannot fire", function () {
+test("cycle: beats the import cap and needs no grid reading", function () {
   const h = fresh();
-  assert.equal(
-    h.decideOn(ctx({ gridFresh: false, kWexport: 5, minOfDay: 540 })),
-    false
-  );
+  assert.equal(dec(h, { minOfDay: 960, gridFresh: false, kWimport: 4 }, true).on, true);
 });
 
-test("grid unknown: schedule term still fires after 11:00", function () {
+test("cycle: done once the on-time target is reached -> off", function () {
   const h = fresh();
-  assert.equal(h.decideOn(ctx({ gridFresh: false, minOfDay: 660 })), true);
+  assert.equal(dec(h, { minOfDay: 960, reachedTemp: true }, false, true, "cycle").on, false);
 });
 
-test("time unknown: base export term still fires", function () {
+test("night: off, no grid heating", function () {
   const h = fresh();
-  assert.equal(
-    h.decideOn(ctx({ timeFresh: false, kWexport: 2, minOfDay: 0 })),
-    true
-  );
+  assert.equal(dec(h, { minOfDay: 0, reachedTemp: false }).on, false);
+  assert.equal(dec(h, { minOfDay: 1400 }, false, true, "cycle").on, false);
 });
 
-test("time unknown: schedule terms suppressed", function () {
+test("no clock: heats like a plain geyser", function () {
   const h = fresh();
-  assert.equal(
-    h.decideOn(ctx({ timeFresh: false, kWexport: 0, minOfDay: 660 })),
-    false
-  );
-  // after-10 export term also needs the clock
-  assert.equal(
-    h.decideOn(ctx({ timeFresh: false, kWexport: 1, minOfDay: 600 })),
-    false
-  );
+  assert.deepEqual(dec(h, { timeFresh: false, gridFresh: false }), { on: true, force: false, reason: "noclock" });
 });
 
-// ===========================================================================
-//  Pure OFF (import cap) logic
-// ===========================================================================
-
-test("before 10:00 import > 2 kW sheds", function () {
+test("no demand (thermostat mode) always off, forced", function () {
   const h = fresh();
-  assert.equal(h.decideOff(ctx({ minOfDay: 540, kWimport: 2.5 })), true);
+  assert.deepEqual(dec(h, { demand: false, minOfDay: 960, kWexport: 5 }), { on: false, force: true, reason: "" });
 });
-
-test("before 10:00 import exactly 2 kW does not shed (strict >)", function () {
-  const h = fresh();
-  assert.equal(h.decideOff(ctx({ minOfDay: 540, kWimport: 2.0 })), false);
-});
-
-test("after 10:00 import > 3 kW sheds", function () {
-  const h = fresh();
-  assert.equal(h.decideOff(ctx({ minOfDay: 600, kWimport: 3.5 })), true);
-});
-
-test("after 10:00 import 2.5 kW does not shed (cap is 3)", function () {
-  const h = fresh();
-  assert.equal(h.decideOff(ctx({ minOfDay: 600, kWimport: 2.5 })), false);
-});
-
-test("grid unknown: import cap cannot be enforced", function () {
-  const h = fresh();
-  assert.equal(
-    h.decideOff(ctx({ gridFresh: false, kWimport: 5, minOfDay: 540 })),
-    false
-  );
-});
-
-test("time unknown: import cap uses the stricter (before-10) limit", function () {
-  const h = fresh();
-  assert.equal(
-    h.decideOff(ctx({ timeFresh: false, kWimport: 2.5, minOfDay: 600 })),
-    true
-  );
-});
-
-// ===========================================================================
-//  computeKW
-// ===========================================================================
 
 test("computeKW splits export and import by sign", function () {
   const h = fresh();
-  assert.deepEqual(h.computeKW(-2500), { kWimport: 0, kWexport: 2.5 });
-  assert.deepEqual(h.computeKW(1500), { kWimport: 1.5, kWexport: 0 });
-  assert.deepEqual(h.computeKW(0), { kWimport: 0, kWexport: 0 });
+  let kw = h.computeKW(-1500);
+  assert.equal(kw.kWexport, 1.5);
+  assert.equal(kw.kWimport, 0);
+  kw = h.computeKW(800);
+  assert.equal(kw.kWexport, 0);
+  assert.equal(kw.kWimport, 0.8);
 });
 
-// ===========================================================================
-//  Configurable power settings
-// ===========================================================================
-
-test("export ON thresholds are configurable", function () {
+test("thresholds are configurable", function () {
   const h = fresh();
-  h.CONFIG.power.onExportAnytime = 4.0; // need 4 kW surplus to heat any time
-  assert.equal(h.decideOn(ctx({ minOfDay: 0, kWexport: 3 })), false);
-  assert.equal(h.decideOn(ctx({ minOfDay: 0, kWexport: 4 })), true);
-  h.CONFIG.power.onExportAfter10 = 0.5; // 0.5 kW surplus is enough after 10:00
-  assert.equal(h.decideOn(ctx({ minOfDay: 600, kWexport: 0.5 })), true);
-});
-
-test("import cap thresholds are configurable", function () {
-  const h = fresh();
-  h.CONFIG.power.importCapAfter10 = 1.0; // shed above 1 kW import after 10:00
-  assert.equal(h.decideOff(ctx({ minOfDay: 600, kWimport: 1.5 })), true);
-  assert.equal(h.decideOff(ctx({ minOfDay: 600, kWimport: 0.8 })), false);
+  h.CONFIG.power.solarOnKw = 1.0;
+  assert.equal(h.decideOn(ctx({ minOfDay: 700, kWexport: 1.2 })), true);
+  h.CONFIG.power.importCapKw = 2.0;
+  assert.equal(h.decideOff(ctx({ kWimport: 1.5 })), false);
 });
 
 test("checkConfig warns when the element is bigger than the deadband", function () {
   const h = fresh();
   h.CONFIG.debug = true;
-  h.logs.length = 0;
-  h.CONFIG.power.geyserKw = 10; // deadband = importCapAfter10 + onExportAfter10 = 4
+  h.CONFIG.power.geyserKw = 5.0;
   h.checkConfig();
-  let warned = false;
-  for (let i = 0; i < h.logs.length; i++) {
-    if (h.logs[i].indexOf("WARN") !== -1) warned = true;
-  }
-  assert.ok(warned, "expected a cycling warning");
+  assert.ok(h.logs.some(function (l) { return l.indexOf("WARN") !== -1; }));
 });
 
-test("checkConfig is quiet for a sane element/threshold combination", function () {
+test("checkConfig is quiet for the shipped configuration", function () {
   const h = fresh();
   h.CONFIG.debug = true;
-  h.logs.length = 0;
-  h.CONFIG.power.geyserKw = 3; // deadband 4 >= 3
   h.checkConfig();
-  let warned = false;
-  for (let i = 0; i < h.logs.length; i++) {
-    if (h.logs[i].indexOf("WARN") !== -1) warned = true;
-  }
-  assert.equal(warned, false);
+  assert.ok(!h.logs.some(function (l) { return l.indexOf("WARN") !== -1; }));
 });
 
 // ===========================================================================
-//  tick() integration: precedence, hold, chatter
+//  tick() integration
 // ===========================================================================
 
 test("satisfied tank turns off immediately, bypassing dwell", function () {
   const h = fresh();
   h.CONFIG.thermostat = true; // wired-thermostat mode
   primeClock(h, "12:00");
-  h.setInput(false); // thermostat satisfied
-  h.setSwitch(true); // relay currently on
-  h.state.lastSwitchMs = h.state.nowMs; // pretend it just switched
+  h.setInput(false);
+  h.setSwitch(true);
+  h.state.lastSwitchMs = h.state.nowMs;
   h.tick();
   assert.equal(h.lastSwitch(), false);
 });
 
-test("last resort (after 15:00, never hot) overrides the import cap", function () {
+test("sunny day: on with surplus, holds, sheds after the debounce when the sun fades", function () {
   const h = fresh();
-  primeClock(h, "16:00");
-  h.state.reachedToday = false;
-  h.state.reachedDay = h.state.localDay;
-  h.setInput(true);
+  primeClock(h, "11:00");
+  h.state.reachedToday = true;
   h.setSwitch(false);
-  seedGrid(h, 4000); // importing 4 kW, over the cap
-  // Run past the debounce window: the cap would shed if not for last-resort.
+  h.state.gridFresh = true;
+  h.state.gridTs = 1e12;
+  h.state.gridW = -2500;
   h.tick();
-  h.tick();
-  h.tick();
-  h.tick();
-  assert.equal(h.state.relayOn, true);
   assert.equal(h.lastSwitch(), true);
+  assert.equal(h.state.onReason, "solar");
+  h.setSwitch(true);
+  h.state.gridW = 500; // flat eats the surplus: 0.5 kW import, within the cap
+  h.tick();
+  assert.equal(h.switchCalls.length, 1, "holds");
+  h.state.gridW = 1800; // cloud: import over the 1 kW cap
+  h.state.nowMs += 200000; // past the dwell
+  h.tick();
+  h.tick();
+  assert.equal(h.switchCalls.length, 1, "debouncing");
+  h.tick();
+  assert.equal(h.lastSwitch(), false);
 });
 
-test("import cap sheds only after the debounce window", function () {
+test("cloudy day: one cycle from 15:00 until the on-time target, then off", function () {
   const h = fresh();
-  primeClock(h, "10:30"); // after 10:00, before 11:00 -> no schedule ON term
-  h.state.reachedToday = true; // no last resort
-  h.state.reachedDay = h.state.localDay;
-  h.setInput(true);
-  h.setSwitch(true); // relay on
-  seedGrid(h, 3500); // importing 3.5 kW, over the 3 kW cap
-  h.CONFIG.importCapDebounceTicks = 3;
-  h.tick(); // streak 1 -> hold
-  h.tick(); // streak 2 -> hold
-  assert.equal(h.switchCalls.length, 0);
-  h.tick(); // streak 3 -> shed
-  assert.equal(h.switchCalls.length, 1);
+  primeClock(h, "15:00");
+  h.state.reachedToday = false;
+  h.state.onS = 80 * 60; // 80 min of solar earlier: 10 min short
+  h.setSwitch(false);
+  seedGrid(h, 3500); // importing — the cycle ignores the cap
+  h.tick();
+  assert.equal(h.lastSwitch(), true);
+  assert.equal(h.state.onReason, "cycle");
+  h.setSwitch(true);
+  for (let i = 0; i < 61; i++) {
+    h.state.gridTs = h.state.nowMs + 10000;
+    h.tick();
+  }
+  assert.equal(h.state.reachedToday, true);
+  assert.equal(h.lastSwitch(), false, "off after topping up to 90 min");
+});
+
+test("evening and night: no grid heating at all", function () {
+  const h = fresh();
+  primeClock(h, "20:00");
+  h.state.reachedToday = true;
+  h.setSwitch(true); // e.g. left on by a reboot
+  h.state.lastSwitchMs = -1e9;
+  h.tick();
   assert.equal(h.lastSwitch(), false);
 });
 
 test("no redundant Switch.Set when already in the desired state", function () {
   const h = fresh();
-  primeClock(h, "12:00"); // after 11:00 -> desired ON
-  h.setInput(true);
-  h.setSwitch(true); // already on
-  h.tick();
-  assert.equal(h.switchCalls.length, 0);
-});
-
-test("holds in the deadband (surplus below ON, no import) — no switching", function () {
-  const h = fresh();
-  primeClock(h, "09:00");
-  h.setInput(true);
-  h.state.gridW = -1000; // exporting 1 kW: below the 2 kW before-10 ON threshold
-  h.state.gridFresh = true;
-  h.state.gridTs = 1000000000; // never stale
-  h.setSwitch(false);
-  h.tick();
-  assert.equal(h.switchCalls.length, 0); // stays off
+  primeClock(h, "16:00");
+  h.state.reachedToday = false;
   h.setSwitch(true);
   h.tick();
-  assert.equal(h.switchCalls.length, 0); // stays on
+  assert.equal(h.switchCalls.length, 0);
 });
 
 test("minimum dwell blocks a second change inside the window", function () {
   const h = fresh();
   h.state.nowMs = 1000000;
-  h.setRelay(true, false); // off -> on, allowed (first switch)
+  h.setRelay(true, false);
   assert.equal(h.switchCalls.length, 1);
-  h.state.nowMs += 30000; // 30 s < 120 s dwell
-  h.setRelay(false, false); // blocked
+  h.state.nowMs += 30000;
+  h.setRelay(false, false);
   assert.equal(h.switchCalls.length, 1);
-  h.state.nowMs += 200000; // past the dwell
-  h.setRelay(false, false); // allowed
+  h.state.nowMs += 200000;
+  h.setRelay(false, false);
   assert.equal(h.switchCalls.length, 2);
   assert.equal(h.lastSwitch(), false);
 });
@@ -323,9 +263,9 @@ test("minimum dwell blocks a second change inside the window", function () {
 test("force bypasses the dwell window", function () {
   const h = fresh();
   h.state.nowMs = 1000000;
-  h.setRelay(true, false); // on
-  h.state.nowMs += 1000; // well within dwell
-  h.setRelay(false, true); // forced off
+  h.setRelay(true, false);
+  h.state.nowMs += 1000;
+  h.setRelay(false, true);
   assert.equal(h.switchCalls.length, 2);
   assert.equal(h.lastSwitch(), false);
 });
