@@ -1,0 +1,963 @@
+// house-diverter — parallel-PID solar diverter + geyser-1 temperature keeper.
+//
+// Runs on a Shelly Dimmer 0/1-10V PM Gen3 whose 0-10V output drives a
+// phase-angle power regulator feeding two 2 kW house geysers:
+//   - Geyser 1 is always on the regulator. A DS18B20 (add-on, temperature:100)
+//     sits on its HOT OUTLET PIPE, so tank temperature is ESTIMATED (see tank).
+//   - Geyser 2 joins via a contactor driven by a remote Shelly 1 Mini (Switch.Set
+//     over HTTP), only on solar surplus or the afternoon catch-up.
+// Grid power is polled over HTTP from a Shelly EM Gen3 (em1:0, +import/-export).
+//
+// Control: several demands, the GREATEST wins (u = max):
+//   uDiv     diversion PI on grid power (SP 0 kW) -> soaks export
+//   uTemp    proportional band on the tank estimate (100 % at or below minC,
+//            0 % at minC+bandC), only inside the grid-heating window. The band
+//            sits ABOVE the minimum so the tank settles above it (~minC+1.8)
+//   g1Guar   100 % after 15:00 if geyser 1 got < g1MinKwh today
+//   g2Catch  100 % after 15:00 if geyser 2 got < g2Min effective minutes today
+//   past     100 % in the afternoon if the tank has not reached 60 °C for 7 days
+// and then a HARD MAXIMUM: at tEst >= maxC every demand is overridden to 0 %.
+// Geyser 1's thermostat is set to 90 °C, so this software limit is what keeps
+// the tank (and geyser 2, which shares the regulator) from overheating.
+// While uTemp leads, the diversion integral TRACKS u (back-calculation), so
+// handover is bumpless and nothing winds up. uTemp has no integral -> no windup.
+// u is % of CONNECTED element power (linear in kW); a calibrated curve maps it to
+// dimmer brightness (the regulator is non-linear, cuts off above 0 V, saturates
+// below 10 V).
+//
+// Faults surface on virtual components (Shelly cloud app): boolean fault flag,
+// text fault codes, enum mode, number tEst / u. Status JSON for the flat-geyser
+// controller: http://<this-ip>/script/<id>/status
+//
+// SETUP: see house-diverter/README.md (virtual components, Light config,
+// calibration, schedule watchdog). Paste or deploy the stripped build from dist/.
+//
+// Engine: Shelly mJS (ES5.1 subset). `let` only, no arrow functions, no classes,
+// no closures over locals, NO HOISTING (every function is declared before the
+// single top-level start() call at the bottom). <= 5 RPC calls in flight: this
+// script uses at most 4 channels (EM GET, other HTTP, Light.Set, misc local).
+
+// ===========================================================================
+//  VARIABLE SECTION — edit everything in here.
+// ===========================================================================
+let CONFIG = {
+  // ---- Grid meter (remote EM Gen3) ----------------------------------------
+  em: {
+    url: "http://192.168.1.21/rpc/EM1.GetStatus?id=0",
+    timeoutS: 2,
+    scale: 1.0, // act_power sign: +import / -export. -1 flips CT polarity.
+  },
+  gridMaxAgeMs: 10000, // older grid reading -> unknown (diversion ramps to 0)
+  sampleMs: 2000,      // control loop period
+
+  // ---- Elements (kW) -------------------------------------------------------
+  g1Kw: 1.88, // measured at full output (calibration sweep 2026-11-14)
+  g2Kw: 1.88, // assumed equal to geyser 1 (2 kW nominal)
+
+  // ---- Diversion PI on grid power -------------------------------------------
+  div: {
+    sp: 0.0,          // target grid kW (0.1 = keep ~100 W import margin)
+    kp: 10.0,         // %/kW
+    ki: 2.0,          // %/kW/s
+    direction: 1,     // -1 if the loop runs backwards (CT reversed)
+    trackS: 5,        // back-calculation tracking time constant (s)
+    staleRampPctS: 5, // grid unknown -> ramp diversion down at this %/s
+  },
+
+  // ---- Geyser 1 minimum temperature (proportional band) --------------------
+  temp: {
+    sensor: "temperature:100", // DS18B20 on the hot outlet pipe
+    minC: 55,  // minimum (legionella): uTemp = 100 % at or below minC ...
+    bandC: 2,  // ... falling to 0 % at minC + bandC (settles ~minC + 1.8)
+    hystC: 2,  // G2 / catch-up drop out below minC - hystC
+    maxC: 65,     // HARD MAXIMUM: all heating stops at or above this ...
+    maxHystC: 2,  // ... and resumes below maxC - maxHystC
+    overC: 3,     // estimate this far above maxC -> "overtemp" fault
+  },
+
+  // ---- Pasteurisation: reach targetC at least every everyDays ----------------
+  past: {
+    targetC: 60,
+    everyDays: 7,
+    fromMin: 780,   // 13:00 — afternoon, so morning solar gets the first go
+    untilMin: 1380, // 23:00
+  },
+
+  // ---- Grid-heating window (local minutes of day) ---------------------------
+  win: { fromMin: 240, untilMin: 1380 }, // 04:00 .. 23:00
+
+  // ---- Daily guarantees ------------------------------------------------------
+  guar: {
+    atMin: 900,    // 15:00: check what each geyser got today
+    g1MinKwh: 3.0, // geyser 1 heat (estimated kWh) below this -> 100 % until met
+    g2Min: 90,     // geyser 2 effective full-power minutes below this -> catch-up
+  },
+
+  // ---- Tank estimate (outlet-pipe sensor) ------------------------------------
+  tank: {
+    litres: 150,
+    lossCPerHour: 1.0, // standby loss
+    thermostatC: 90,   // estimate never exceeds the real thermostat cut-out
+    flowRiseC: 1.0,    // pipe rise within flowWindowS -> hot water is flowing
+    flowWindowS: 60,
+    drawMinS: 45,      // shorter draws may only correct the estimate upwards
+    coolC: 0.3,        // pipe this far below its peak -> draw ended
+  },
+
+  // ---- Geyser 2 contactor (remote Shelly 1 Mini) -----------------------------
+  g2: {
+    enabled: false, // set true once geyser 2 is wired to the contactor
+    url: "http://192.168.1.24/rpc/Switch.Set?id=0",
+    timeoutS: 3,
+    onPct: 95,        // u >= this for onMs (diversion leading) -> switch in
+    onMs: 60000,
+    offPct: 30,       // u <= this for offMs -> switch out
+    offMs: 60000,
+    minOffMs: 300000, // contactor must stay off this long before re-closing
+    toggleAfterS: 300, // contactor self-drops if not re-asserted (dead script)
+    reassertMs: 60000,
+  },
+
+  // ---- Flat-geyser controller watch ------------------------------------------
+  flat: {
+    url: "http://192.168.1.22/rpc/Script.GetStatus?id=1",
+    everyMs: 60000,
+    timeoutS: 3,
+  },
+
+  // ---- Output to the regulator (light:0, 0-10V) ------------------------------
+  out: {
+    lightId: 0,
+    // [demand %, brightness %] pairs, ascending. Demand = % of connected element
+    // power. Fill from the calibration sweep; first pair = cut-off brightness.
+    // Calibrated 2026-11-14 (tools/calibrate.js, house load steady): cut-off
+    // ~25 %, full power (1.88 kW) from 80 %.
+    curve: [[0, 24], [3, 28], [7.8, 32], [14.1, 36], [23.3, 40], [32.9, 44], [45.3, 48],
+      [54.5, 52], [64, 56], [72, 60], [90.4, 70], [100, 80]],
+    onPct: 3,         // light turns on at demand >= onPct ...
+    offPct: 1,        // ... and off below offPct (hysteresis at the cut-off)
+    minStep: 0.5,     // brightness change needed to send a new Light.Set
+    wholeSteps: false, // true if Light.Set only accepts integer brightness
+    transitionS: 0.5,
+    toggleAfterS: 120, // light self-drops if not re-asserted (dead script)
+    reassertMs: 30000,
+  },
+
+  // ---- Fault reporting (virtual components) ----------------------------------
+  vc: {
+    enabled: true,
+    fault: 200,  // boolean:200
+    text: 200,   // text:200
+    mode: 200,   // enum:200 (idle, divert, temp, g1guar, g2catch, past, hot)
+    tEst: 200,   // number:200
+    u: 201,      // number:201
+  },
+  faultDelayMs: 60000, // a fault must persist this long before it is raised
+
+  resetHour: 4,          // daily accumulators reset at this local hour
+  kvsKey: "hdiv",
+  kvsEveryMs: 900000,    // persist at most every 15 min (flash wear)
+
+  debug: true,
+  logEveryTicks: 5,
+};
+// ===========================================================================
+
+let state = {
+  nowMs: 0,
+  ticks: 0,
+
+  // grid
+  gridW: 0.0,
+  gridTs: 0,
+  gridFresh: false,
+  emInFlight: false,
+  emReqMs: 0,
+
+  // clock
+  minOfDay: 0,
+  localDay: 0,
+  unixtime: 0,
+  timeFresh: false,
+
+  // controllers
+  iDiv: 0.0,
+  uDiv: 0.0,
+  uTemp: 0.0,
+  u: 0.0,
+  src: "idle",
+
+  // tank estimate
+  tEst: null,
+  tPipe: null,
+  pipeRef: null,
+  pipeRefMs: 0,
+  inDraw: false,
+  drawPeak: 0.0,
+  drawStartMs: 0,
+
+  // daily accumulators (persisted)
+  accDay: -1,
+  g1Kwh: 0.0,
+  g2Min: 0.0,
+  g1Guar: false,
+  g2Catch: false,
+  hot: false,        // hard maximum active
+  pastTs: 0,         // unixtime the estimate last reached past.targetC (persisted)
+  pastActive: false,
+
+  // geyser 2 contactor
+  g2On: false,         // confirmed by a successful Switch.Set reply
+  g2OkMs: -100000000,  // last confirmed ON
+  g2OffMs: -100000000, // when it last went off (min-off dwell)
+  g2SentOn: false,
+  g2SentMs: -100000000,
+  g2Fails: 0,
+  highMs: 0,
+  lowMs: 0,
+
+  // other-HTTP channel (G2 commands + flat watch)
+  ohInFlight: false,
+  ohReqMs: 0,
+  ohKind: "",
+  flatPollMs: -100000000,
+  flatFails: 0,
+
+  // output
+  outOn: false,
+  lastB: -1, // -1 = nothing sent yet (first command always goes out)
+  lastOn: false,
+  lightSentMs: -100000000,
+  lightInFlight: false,
+  lightReqMs: 0,
+  lightErr: false,
+
+  // misc local channel (KVS + virtual components)
+  miscInFlight: false,
+  miscReqMs: 0,
+  kvsLoaded: false,
+  kvsPendT: null, // stored estimate waiting for the clock to be aged properly
+  kvsPendTs: 0,
+  kvsSavedMs: -100000000,
+  kvsForce: false,
+  kvsErr: false,
+  savedT: -1000,
+  savedE: -1,
+  savedG: -1,
+  pub: { fault: null, text: null, mode: null, tEst: null, u: null },
+  vcWarned: false,
+
+  // faults: raw-since timestamps (-1 = not present) and the active list
+  since: { grid: -1, sensor: -1, clock: -1, g2: -1, flat: -1, light: -1, kvs: -1, overtemp: -1 },
+  faultText: "OK",
+};
+
+function log(msg) {
+  if (CONFIG.debug) print("[hdiv] " + msg);
+}
+
+function clamp(x, lo, hi) {
+  if (x < lo) return lo;
+  if (x > hi) return hi;
+  return x;
+}
+
+function round1(x) {
+  return Math.round(x * 10) / 10;
+}
+
+// Two-digit field (e.g. "07") at index i; -1 on garbage.
+function twoDigit(s, i) {
+  let a = s.charCodeAt(i) - 48;
+  let b = s.charCodeAt(i + 1) - 48;
+  if (a < 0 || a > 9 || b < 0 || b > 9) return -1;
+  return a * 10 + b;
+}
+
+// ---- Pure helpers (unit-tested directly) -----------------------------------
+
+// Piecewise-linear lookup in [[x, y], ...] (x ascending), clamped at the ends.
+function curveLookup(c, x) {
+  if (x <= c[0][0]) return c[0][1];
+  for (let i = 1; i < c.length; i++) {
+    if (x <= c[i][0]) {
+      let x0 = c[i - 1][0];
+      let y0 = c[i - 1][1];
+      let x1 = c[i][0];
+      let y1 = c[i][1];
+      if (x1 === x0) return y1;
+      return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+    }
+  }
+  return c[c.length - 1][1];
+}
+
+// Is minute-of-day m inside [from, until)? Handles windows that wrap midnight.
+function inWindow(m, from, until) {
+  if (from <= until) return m >= from && m < until;
+  return m >= from || m < until;
+}
+
+// Temperature demand: full power at or below minC, proportional band above it,
+// so the steady state (heat in = standby loss) is always above the minimum.
+function tempDemand(tEst, active) {
+  if (!active || tEst === null) return 0;
+  let t = CONFIG.temp;
+  return clamp((t.minC + t.bandC - tEst) / t.bandC * 100, 0, 100);
+}
+
+// One diversion PI step with clamping anti-windup: the integral may grow until
+// the output saturates, but not beyond (it never freezes short of 100 %).
+// Returns {u, i}.
+function divStep(e, dt, iPrev) {
+  let d = CONFIG.div;
+  let P = d.kp * e;
+  let iNew = iPrev + d.ki * e * dt;
+  if (e > 0 && P + iNew > 100) iNew = Math.max(iPrev, 100 - P);
+  iNew = clamp(iNew, 0, 100);
+  return { u: clamp(P + iNew, 0, 100), i: iNew };
+}
+
+// Back-calculation: pull a losing controller's integral towards the selected u.
+function trackIntegral(i, uSel, uOwn, dt) {
+  return clamp(i + (uSel - uOwn) * dt / CONFIG.div.trackS, 0, 100);
+}
+
+function connectedKw() {
+  return CONFIG.g1Kw + (state.g2On ? CONFIG.g2Kw : 0);
+}
+
+// Power the DIVERSION controller is putting in (what the flat geyser may claim).
+// Grid top-up (uTemp / guarantees) is not surplus. (While uTemp leads, uDiv is
+// tracking u, so it must not be read as diversion power.)
+function estimateDivKw() {
+  if (state.src !== "divert") return 0;
+  return state.u / 100 * connectedKw();
+}
+
+// Boot estimate when nothing better is known: just under the uTemp=100 % point,
+// so geyser 1 gets a short top-up instead of being assumed hot.
+function bootEst() {
+  return CONFIG.temp.minC - CONFIG.temp.hystC - 0.5;
+}
+
+// ---- Readers ----------------------------------------------------------------
+
+function readClock() {
+  let sys = Shelly.getComponentStatus("sys");
+  if (!sys || typeof sys.time !== "string" || sys.time.length < 5 ||
+      typeof sys.unixtime !== "number" || sys.unixtime <= 0) {
+    state.timeFresh = false;
+    return;
+  }
+  let hh = twoDigit(sys.time, 0);
+  let mm = twoDigit(sys.time, 3);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    state.timeFresh = false;
+    return;
+  }
+  state.minOfDay = hh * 60 + mm;
+  state.unixtime = sys.unixtime;
+  let off = sys.utc_offset;
+  if (off === null || off === undefined) {
+    let utcMin = Math.floor((sys.unixtime % 86400) / 60);
+    let d = state.minOfDay - utcMin;
+    while (d <= -720) { d += 1440; }
+    while (d > 840) { d -= 1440; }
+    off = d * 60;
+  }
+  state.localDay = Math.floor((sys.unixtime + off - CONFIG.resetHour * 3600) / 86400);
+  state.timeFresh = true;
+}
+
+function readPipe() {
+  let st = Shelly.getComponentStatus(CONFIG.temp.sensor);
+  state.tPipe = (st && typeof st.tC === "number") ? st.tC : null;
+}
+
+// ---- Tank estimate ------------------------------------------------------------
+
+// Advance the tank estimate by dt seconds using the power applied over the last
+// interval (state.u), standby loss, and outlet-pipe corrections.
+function updateTank(dt) {
+  let k = CONFIG.tank;
+  let est = state.tEst;
+  if (est === null) est = bootEst();
+  est += (state.u / 100) * CONFIG.g1Kw * dt / (k.litres * 4.186);
+  est -= k.lossCPerHour * dt / 3600;
+
+  let p = state.tPipe;
+  if (p !== null) {
+    if (!state.inDraw &&
+        (state.pipeRef === null || state.nowMs - state.pipeRefMs >= k.flowWindowS * 1000)) {
+      state.pipeRef = p;
+      state.pipeRefMs = state.nowMs;
+    }
+    if (!state.inDraw && p - state.pipeRef >= k.flowRiseC) {
+      state.inDraw = true;
+      state.drawPeak = p;
+      state.drawStartMs = state.nowMs;
+    }
+    if (state.inDraw) {
+      if (p > state.drawPeak) {
+        state.drawPeak = p;
+      } else if (p <= state.drawPeak - k.coolC) {
+        // Draw over: the peak is the tank-top temperature. Long draws correct
+        // both ways; short ones (pipe may not have fully heated) only upwards.
+        if (state.nowMs - state.drawStartMs >= k.drawMinS * 1000 || state.drawPeak > est) {
+          est = state.drawPeak;
+        }
+        state.inDraw = false;
+        state.pipeRef = p;
+        state.pipeRefMs = state.nowMs;
+      }
+    }
+    if (p > est) est = p; // the pipe can't be hotter than the tank
+  } else {
+    state.inDraw = false; // sensor missing: model-only
+    state.pipeRef = null;
+  }
+  if (est > k.thermostatC) est = k.thermostatC;
+  state.tEst = est;
+}
+
+// ---- Daily accumulators & guarantees -------------------------------------------
+
+function accumulate(dt) {
+  state.g1Kwh += (state.u / 100) * CONFIG.g1Kw * dt / 3600;
+  if (state.g2On) state.g2Min += (dt / 60) * (state.u / 100);
+}
+
+function reconcileDay() {
+  if (state.timeFresh && state.kvsLoaded && state.localDay !== state.accDay) {
+    state.accDay = state.localDay;
+    state.g1Kwh = 0;
+    state.g2Min = 0;
+    state.g2Catch = false;
+    state.kvsForce = true;
+    log("daily reset, day=" + state.localDay);
+  }
+}
+
+function updateGuarantees() {
+  let g = CONFIG.guar;
+  let t = CONFIG.temp;
+  let late = state.timeFresh && state.accDay === state.localDay &&
+    state.minOfDay >= g.atMin && inWindow(state.minOfDay, CONFIG.win.fromMin, CONFIG.win.untilMin);
+  // A measured pipe temperature at or above the comfort band is real proof the
+  // tank is hot (the pipe can only read below the tank): no energy top-up.
+  let pipeHot = state.tPipe !== null && state.tPipe >= t.minC + t.bandC;
+  state.g1Guar = late && state.g1Kwh < g.g1MinKwh && !pipeHot;
+  if (!late || state.g1Guar || !CONFIG.g2.enabled || state.g2Min >= g.g2Min) {
+    state.g2Catch = false;
+  } else if (state.g2Catch) {
+    if (state.tEst < t.minC - t.hystC) state.g2Catch = false; // geyser 1 first
+  } else if (state.tEst >= t.minC) {
+    state.g2Catch = true;
+  }
+}
+
+// Hard maximum with hysteresis on the tank estimate.
+function updateMax() {
+  let t = CONFIG.temp;
+  if (state.hot) {
+    if (state.tEst < t.maxC - t.maxHystC) state.hot = false;
+  } else if (state.tEst >= t.maxC) {
+    state.hot = true;
+    log("max temperature reached: heating stopped");
+  }
+}
+
+// Pasteurisation: if the tank has not reached targetC for everyDays, heat it
+// there in the afternoon window. Unknown history starts the clock now.
+function updatePast() {
+  let c = CONFIG.past;
+  if (!state.timeFresh) { state.pastActive = false; return; }
+  if (state.pastTs <= 0) state.pastTs = state.unixtime;
+  if (state.tEst >= c.targetC) {
+    if (state.pastActive) state.kvsForce = true;
+    state.pastTs = state.unixtime;
+    state.pastActive = false;
+    return;
+  }
+  state.pastActive = (state.unixtime - state.pastTs >= c.everyDays * 86400) &&
+    inWindow(state.minOfDay, c.fromMin, c.untilMin);
+}
+
+// ---- Controllers & selector ------------------------------------------------------
+
+function control(dt) {
+  let tempActive = !state.timeFresh ||
+    inWindow(state.minOfDay, CONFIG.win.fromMin, CONFIG.win.untilMin);
+  state.uTemp = tempDemand(state.tEst, tempActive);
+
+  if (state.gridFresh) {
+    let pv = state.gridW / 1000.0;
+    let e = CONFIG.div.direction * (CONFIG.div.sp - pv);
+    let r = divStep(e, dt, state.iDiv);
+    state.iDiv = r.i;
+    state.uDiv = r.u;
+  } else {
+    state.iDiv = Math.max(0, state.iDiv - CONFIG.div.staleRampPctS * dt);
+    state.uDiv = state.iDiv;
+  }
+
+  let u = state.uDiv;
+  let src = u > 0 ? "divert" : "idle";
+  if (state.uTemp > u) { u = state.uTemp; src = "temp"; }
+  if (state.g1Guar) { u = 100; src = "g1guar"; }
+  else if (state.g2Catch && state.g2On) { u = 100; src = "g2catch"; }
+  else if (state.pastActive) { u = 100; src = "past"; }
+  if (state.hot) {
+    u = 0;            // hard maximum overrides everything
+    src = "hot";
+    state.iDiv = 0;   // restart diversion from zero when the limit releases
+  }
+  state.u = u;
+  state.src = src;
+
+  // Bumpless handover: while the temperature band leads, keep the diversion
+  // integral just under u instead of letting it sit at 0.
+  if (src === "temp" && u > state.uDiv) {
+    state.iDiv = trackIntegral(state.iDiv, u, state.uDiv, dt);
+  }
+}
+
+// ---- Geyser 2 contactor ----------------------------------------------------------
+
+function decideG2() {
+  let t = CONFIG.temp;
+  if (!CONFIG.g2.enabled) return false;
+  if (state.hot) return false; // can't heat geyser 2 without heating geyser 1
+  if (state.g2Catch) return true;
+  if (state.g1Guar) return false;
+  if (!state.gridFresh) return false;
+  if (state.tEst < t.minC - t.hystC) return false;
+  if (state.src !== "divert") return false; // temp band leading -> geyser 1 only
+  if (state.g2On) return state.lowMs < CONFIG.g2.offMs;
+  return state.highMs >= CONFIG.g2.onMs && state.tEst >= t.minC;
+}
+
+// Confirmed contactor state change. Rescale the diversion integral so connected
+// kW x demand stays roughly constant (bumpless gain change).
+function setG2State(on) {
+  if (on === state.g2On) return;
+  let r = CONFIG.g1Kw / (CONFIG.g1Kw + CONFIG.g2Kw);
+  if (on) {
+    state.iDiv = clamp(state.iDiv * r, 0, 100);
+  } else {
+    state.iDiv = clamp(state.iDiv / r, 0, 100);
+    state.g2OffMs = state.nowMs;
+  }
+  state.g2On = on;
+  log("g2 -> " + (on ? "ON" : "OFF"));
+}
+
+function updateG2(dt) {
+  let c = CONFIG.g2;
+  let ms = dt * 1000;
+  state.highMs = (state.src === "divert" && state.u >= c.onPct) ? state.highMs + ms : 0;
+  state.lowMs = (state.u <= c.offPct) ? state.lowMs + ms : 0;
+
+  // Without a fresh confirmation the contactor will have dropped by itself.
+  if (state.g2On && state.nowMs - state.g2OkMs > c.toggleAfterS * 1000) setG2State(false);
+
+  let want = decideG2();
+  if (want && !state.g2On && state.nowMs - state.g2OffMs < c.minOffMs) want = false;
+
+  if (!c.enabled) return;
+  let due = (want !== state.g2SentOn) || (state.nowMs - state.g2SentMs >= c.reassertMs);
+  if (due) sendG2(want);
+}
+
+// ---- Other-HTTP channel: G2 commands (priority) and the flat-script watch ---------
+
+function ohFree() {
+  if (state.ohInFlight && state.nowMs - state.ohReqMs > 10000) state.ohInFlight = false;
+  return !state.ohInFlight;
+}
+
+function sendG2(on) {
+  if (!ohFree()) return;
+  let c = CONFIG.g2;
+  let url = c.url + "&on=" + (on ? "true" : "false");
+  if (on) url = url + "&toggle_after=" + c.toggleAfterS;
+  if (!on && state.g2SentOn) state.g2OffMs = state.nowMs;
+  state.g2SentOn = on;
+  state.g2SentMs = state.nowMs;
+  state.ohInFlight = true;
+  state.ohReqMs = state.nowMs;
+  state.ohKind = on ? "g2on" : "g2off";
+  Shelly.call("HTTP.GET", { url: url, timeout: c.timeoutS }, onOther);
+}
+
+function pollFlat() {
+  if (state.nowMs - state.flatPollMs < CONFIG.flat.everyMs) return;
+  if (!ohFree()) return;
+  state.flatPollMs = state.nowMs;
+  state.ohInFlight = true;
+  state.ohReqMs = state.nowMs;
+  state.ohKind = "flat";
+  Shelly.call("HTTP.GET", { url: CONFIG.flat.url, timeout: CONFIG.flat.timeoutS }, onOther);
+}
+
+function onOther(res, ec, em) {
+  try {
+    state.ohInFlight = false;
+    let ok = (ec === 0 && res && res.code === 200);
+    if (state.ohKind === "flat") {
+      let running = false;
+      if (ok) {
+        let st = null;
+        try { st = JSON.parse(res.body); } catch (e) { st = null; }
+        running = (st && st.running === true) ? true : false;
+      }
+      state.flatFails = running ? 0 : state.flatFails + 1;
+      return;
+    }
+    if (ok) {
+      state.g2Fails = 0;
+      if (state.ohKind === "g2on") {
+        state.g2OkMs = state.nowMs;
+        setG2State(true);
+      } else {
+        setG2State(false);
+      }
+    } else {
+      state.g2Fails++;
+      log("g2 cmd failed: " + (ok ? "" : em));
+    }
+  } catch (e) {
+    print("[hdiv] onOther error: " + e);
+  }
+}
+
+// ---- Output -----------------------------------------------------------------------
+
+function writeOutput() {
+  let o = CONFIG.out;
+  if (state.outOn) {
+    if (state.u < o.offPct) state.outOn = false;
+  } else if (state.u >= o.onPct) {
+    state.outOn = true;
+  }
+  let b = 0;
+  if (state.outOn) {
+    b = curveLookup(o.curve, state.u);
+    if (o.wholeSteps) b = Math.round(b);
+    b = clamp(b, 1, 100);
+  }
+  let changed = (state.outOn !== state.lastOn) || state.lastB < 0 ||
+    Math.abs(b - state.lastB) >= o.minStep;
+  let due = state.nowMs - state.lightSentMs >= o.reassertMs;
+  if (!changed && !due) return;
+  if (state.lightInFlight) {
+    if (state.nowMs - state.lightReqMs <= 10000) return;
+    state.lightInFlight = false; // stuck: re-arm
+  }
+  let params = { id: o.lightId, on: state.outOn, transition_duration: o.transitionS };
+  if (state.outOn) {
+    params.brightness = b;
+    params.toggle_after = o.toggleAfterS;
+  }
+  state.lastB = b;
+  state.lastOn = state.outOn;
+  state.lightSentMs = state.nowMs;
+  state.lightInFlight = true;
+  state.lightReqMs = state.nowMs;
+  Shelly.call("Light.Set", params, onLightSet);
+}
+
+function onLightSet(res, ec, em) {
+  state.lightInFlight = false;
+  state.lightErr = (ec !== 0);
+  if (ec !== 0) {
+    state.lastB = -1; // resend next tick
+    log("Light.Set failed: " + em);
+  }
+}
+
+// ---- Grid fetch -------------------------------------------------------------------
+
+function fetchGrid() {
+  if (state.emInFlight) {
+    if (state.nowMs - state.emReqMs > CONFIG.em.timeoutS * 1000 + 5000) {
+      state.emInFlight = false;
+    } else {
+      return;
+    }
+  }
+  state.emInFlight = true;
+  state.emReqMs = state.nowMs;
+  Shelly.call("HTTP.GET", { url: CONFIG.em.url, timeout: CONFIG.em.timeoutS }, onGrid);
+}
+
+function onGrid(res, ec, em) {
+  state.emInFlight = false;
+  if (ec !== 0 || !res || res.code !== 200) return;
+  let st = null;
+  try { st = JSON.parse(res.body); } catch (e) { return; }
+  if (!st || typeof st.act_power !== "number") return;
+  state.gridW = st.act_power * CONFIG.em.scale;
+  state.gridTs = state.nowMs;
+  state.gridFresh = true;
+}
+
+// ---- Faults -----------------------------------------------------------------------
+
+function raw(key, present) {
+  if (!present) {
+    state.since[key] = -1;
+    return false;
+  }
+  if (state.since[key] < 0) state.since[key] = state.nowMs;
+  return state.nowMs - state.since[key] >= CONFIG.faultDelayMs;
+}
+
+function updateFaults() {
+  let list = "";
+  if (raw("grid", !state.gridFresh)) list = list + ",grid";
+  if (raw("sensor", state.tPipe === null)) list = list + ",sensor";
+  if (raw("clock", !state.timeFresh)) list = list + ",clock";
+  if (raw("g2", CONFIG.g2.enabled && state.g2Fails >= 2)) list = list + ",g2";
+  if (raw("flat", state.flatFails >= 2)) list = list + ",flat";
+  if (raw("light", state.lightErr)) list = list + ",light";
+  if (raw("kvs", state.kvsErr)) list = list + ",kvs";
+  if (raw("overtemp", state.tEst >= CONFIG.temp.maxC + CONFIG.temp.overC)) list = list + ",overtemp";
+  state.faultText = list.length > 0 ? list.slice(1) : "OK";
+}
+
+// ---- Misc local channel: KVS persistence first, then virtual components -----------
+
+function miscFree() {
+  if (state.miscInFlight && state.nowMs - state.miscReqMs > 10000) state.miscInFlight = false;
+  return !state.miscInFlight;
+}
+
+function miscCall(method, params) {
+  state.miscInFlight = true;
+  state.miscReqMs = state.nowMs;
+  Shelly.call(method, params, onMisc);
+}
+
+function onMisc(res, ec, em) {
+  state.miscInFlight = false;
+  if (ec !== 0 && !state.vcWarned) {
+    state.vcWarned = true; // missing virtual component: warn once, not a fault
+    log("misc RPC failed: " + em);
+  }
+}
+
+function kvsValue() {
+  return JSON.stringify({
+    d: state.accDay,
+    t: round1(state.tEst),
+    ts: state.unixtime,
+    e: Math.round(state.g1Kwh * 100) / 100,
+    g: round1(state.g2Min),
+    p: state.pastTs,
+  });
+}
+
+function wantSave() {
+  if (!state.kvsLoaded) return false;
+  // Never persist before the clock is valid (ts would be useless) or while a
+  // stored estimate is still waiting to be re-aged: that would overwrite a good
+  // value with the conservative boot estimate.
+  if (!state.timeFresh || state.kvsPendT !== null) return false;
+  if (state.kvsForce) return true;
+  if (state.nowMs - state.kvsSavedMs < CONFIG.kvsEveryMs) return false;
+  return Math.abs(state.tEst - state.savedT) >= 0.5 ||
+    Math.abs(state.g1Kwh - state.savedE) >= 0.05 ||
+    Math.abs(state.g2Min - state.savedG) >= 1;
+}
+
+function saveState() {
+  state.kvsForce = false;
+  state.kvsSavedMs = state.nowMs;
+  state.savedT = state.tEst;
+  state.savedE = state.g1Kwh;
+  state.savedG = state.g2Min;
+  state.miscInFlight = true;
+  state.miscReqMs = state.nowMs;
+  Shelly.call("KVS.Set", { key: CONFIG.kvsKey, value: kvsValue() }, onKvsSave);
+}
+
+function onKvsSave(res, ec, em) {
+  state.miscInFlight = false;
+  state.kvsErr = (ec !== 0);
+  if (ec !== 0) log("KVS.Set failed: " + em);
+}
+
+// Publish one changed virtual-component value per call.
+function publish() {
+  let v = CONFIG.vc;
+  if (!v.enabled) return;
+  let p = state.pub;
+  let fault = state.faultText !== "OK";
+  if (p.fault !== fault) { p.fault = fault; miscCall("Boolean.Set", { id: v.fault, value: fault }); return; }
+  if (p.text !== state.faultText) { p.text = state.faultText; miscCall("Text.Set", { id: v.text, value: state.faultText }); return; }
+  if (p.mode !== state.src) { p.mode = state.src; miscCall("Enum.Set", { id: v.mode, value: state.src }); return; }
+  let t = Math.round(state.tEst * 2) / 2;
+  if (p.tEst !== t) { p.tEst = t; miscCall("Number.Set", { id: v.tEst, value: t }); return; }
+  let u = Math.round(state.u);
+  if (p.u === null || Math.abs(p.u - u) >= 5 || (u === 0) !== (p.u === 0)) {
+    p.u = u;
+    miscCall("Number.Set", { id: v.u, value: u });
+  }
+}
+
+function serviceMisc() {
+  if (!miscFree()) return;
+  if (wantSave()) { saveState(); return; }
+  publish();
+}
+
+// ---- Boot: persisted state ----------------------------------------------------------
+
+function loadState() {
+  state.miscInFlight = true;
+  state.miscReqMs = state.nowMs;
+  Shelly.call("KVS.Get", { key: CONFIG.kvsKey }, onKvsLoad);
+}
+
+function onKvsLoad(res, ec, em) {
+  try {
+    state.miscInFlight = false;
+    readClock();
+    let v = null;
+    if (ec === 0 && res) {
+      v = res.value;
+      if (typeof v === "string") {
+        try { v = JSON.parse(v); } catch (e) { v = null; }
+      }
+    }
+    if (v && typeof v.t === "number") {
+      let hrs = (state.timeFresh && typeof v.ts === "number" && v.ts > 0) ?
+        (state.unixtime - v.ts) / 3600 : -1;
+      if (hrs >= 0 && hrs < 720) {
+        state.tEst = Math.max(v.t - CONFIG.tank.lossCPerHour * hrs, 15);
+      } else {
+        state.tEst = Math.min(v.t, bootEst()); // elapsed time unknown: be conservative
+        if (!state.timeFresh && typeof v.ts === "number" && v.ts > 0) {
+          state.kvsPendT = v.t; // re-age once the clock syncs (see agePending)
+          state.kvsPendTs = v.ts;
+        }
+      }
+    }
+    if (v && typeof v.p === "number" && v.p > 0) state.pastTs = v.p;
+    if (v && typeof v.d === "number") {
+      state.accDay = v.d;
+      state.g1Kwh = typeof v.e === "number" ? v.e : 0;
+      state.g2Min = typeof v.g === "number" ? v.g : 0;
+    }
+    if (v) {
+      // What is stored now counts as "just saved": no immediate rewrite.
+      state.kvsSavedMs = state.nowMs;
+      state.savedT = state.tEst;
+      state.savedE = state.g1Kwh;
+      state.savedG = state.g2Min;
+    }
+  } catch (e) {
+    print("[hdiv] onKvsLoad error: " + e);
+  }
+  state.kvsLoaded = true;
+}
+
+// Boot without a clock started conservatively low. Once NTP syncs (normally
+// seconds later), age the stored estimate properly and keep the higher value.
+// Gives up after 10 min so a long-dead clock stays conservative.
+function agePending() {
+  if (state.kvsPendT === null) return;
+  if (state.nowMs > 600000) { state.kvsPendT = null; return; }
+  if (!state.timeFresh) return;
+  let hrs = (state.unixtime - state.kvsPendTs) / 3600;
+  if (hrs >= 0 && hrs < 720) {
+    let aged = state.kvsPendT - CONFIG.tank.lossCPerHour * hrs;
+    if (aged > state.tEst) state.tEst = aged;
+  }
+  state.kvsPendT = null;
+}
+
+// ---- Status endpoint (read by the flat-geyser controller) ---------------------------
+
+function statusObj() {
+  return {
+    kw: Math.round(estimateDivKw() * 100) / 100,
+    u: round1(state.u),
+    uDiv: round1(state.uDiv),
+    uTemp: round1(state.uTemp),
+    src: state.src,
+    g2: state.g2On,
+    tEst: round1(state.tEst),
+    tPipe: state.tPipe,
+    faults: state.faultText,
+  };
+}
+
+function onStatus(req, res) {
+  res.code = 200;
+  res.headers = [["Content-Type", "application/json"]];
+  res.body = JSON.stringify(statusObj());
+  res.send();
+}
+
+// ---- Main loop ----------------------------------------------------------------------
+
+function step() {
+  let dt = CONFIG.sampleMs / 1000;
+  state.nowMs += CONFIG.sampleMs;
+  state.ticks++;
+
+  readClock();
+  readPipe();
+  agePending();
+  if (!state.kvsLoaded && state.nowMs >= 30000) {
+    state.kvsLoaded = true; // KVS.Get never answered: carry on with defaults
+    log("KVS load timed out");
+  }
+  if (state.gridFresh && state.nowMs - state.gridTs > CONFIG.gridMaxAgeMs) {
+    state.gridFresh = false;
+    log("grid stale");
+  }
+
+  reconcileDay();
+  updateTank(dt);   // uses the u applied over the last interval
+  accumulate(dt);
+  updateGuarantees();
+  updateMax();
+  updatePast();
+  control(dt);
+  updateG2(dt);
+  writeOutput();
+  updateFaults();
+
+  fetchGrid();
+  pollFlat();
+  serviceMisc();
+
+  if (CONFIG.debug && state.ticks % CONFIG.logEveryTicks === 0) {
+    log("g=" + Math.round(state.gridW) + " u=" + Math.round(state.u) + " " + state.src +
+      " div=" + Math.round(state.uDiv) + " tmp=" + Math.round(state.uTemp) +
+      " tE=" + round1(state.tEst) + " tP=" + state.tPipe + " g2=" + state.g2On +
+      " kwh=" + round1(state.g1Kwh) + " f=" + state.faultText);
+  }
+}
+
+function tick() {
+  try {
+    step();
+  } catch (e) {
+    print("[hdiv] tick error: " + e);
+  }
+}
+
+function start() {
+  state.tEst = bootEst();
+  loadState();
+  HTTPServer.registerEndpoint("status", onStatus);
+  Timer.set(CONFIG.sampleMs, true, tick);
+  log("started");
+}
+
+start();

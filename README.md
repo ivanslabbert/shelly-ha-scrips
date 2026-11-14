@@ -18,6 +18,22 @@ One folder per script, named for the script. Each folder is self-contained:
 |--------|-------------|
 | [pid-controller](pid-controller/) | Generic PID control loop for a Shelly output. |
 | [solar-diverter](solar-diverter/) | Ready-to-run PID solar-surplus diverter (Shelly EM Gen3). |
+| [geyser-controller](geyser-controller/) | Solar-surplus geyser on/off control (Shelly 1 Mini Gen 3 + remote EM Gen3). |
+| [house-diverter](house-diverter/) | Parallel-PID diverter + geyser temperature keeper on a 0-10V dimmer driving a phase-angle regulator. |
+
+## The installation
+
+| IP | Device | Script | Role |
+|---|---|---|---|
+| .21 | EM Gen3 | — (solar-diverter disabled) | Grid CT `em1:0`, polled over HTTP by the others |
+| .22 | 1 Mini Gen3 | geyser-controller | Flat geyser 3 kW on/off, blind; **takes surplus first** |
+| .23 | Dimmer 0/1-10V PM Gen3 | house-diverter | 0-10 V → regulator for house geysers 1+2 (2 kW each); DS18B20 on geyser 1 outlet |
+| .24 | 1 Mini Gen3 | — | Geyser 2 contactor, commanded by house-diverter |
+
+Surplus priority works like this: the house diverter publishes how much it's diverting (`/script/1/status`).
+The flat controller counts that as available surplus, switches on first, and the house PID backs off.
+Each device reports faults on virtual components, so they show in the Shelly app, and each watches the
+other: the flat raises `house`, and the dimmer raises `flat`.
 
 ## Conventions
 
@@ -43,7 +59,15 @@ The Shelly scripting engine is **mJS**, not full JavaScript. When writing script
 
 ## Deploying a script
 
-Scripts can be pasted into the device web UI (**Settings → Scripts**) or pushed over RPC:
+The easy way lints the script for mJS limits (no hoisting, no ES6), strips the comments, uploads it in
+1024-byte chunks, enables *Run on startup* and starts it:
+
+```sh
+node tools/deploy.js <device-ip> <folder>/<script>.js <name>
+node tools/strip.js <folder>/<script>.js     # just build dist/<script>.min.js
+```
+
+Scripts can also be pasted into the device web UI (**Settings → Scripts**) or pushed over RPC:
 
 ```sh
 # Create a slot (returns an id), upload code, enable on boot, and start.

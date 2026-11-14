@@ -1,0 +1,161 @@
+# house-diverter
+
+Solar diverter **and** geyser-1 temperature keeper for two 2 kW house geysers on one phase-angle
+power regulator. It runs on a **Shelly Dimmer 0/1-10V PM Gen3**, whose 0-10 V output drives the
+regulator.
+
+- Soaks up solar export by modulating the regulator (grid held at 0 kW). The flat geyser gets
+  surplus first, see [geyser-controller](../geyser-controller/).
+- Keeps geyser 1 at **≥ 55 °C** between **04:00 and 23:00**, importing from the grid if it has to.
+- Enforces a **hard 65 °C maximum**. Geyser 1's thermostat is set to **90 °C**, so this software limit
+  is what stops the tank overheating on sunny days.
+- **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days.
+- Switches **geyser 2** in via a contactor only on solar surplus, or for the afternoon catch-up.
+- Reports faults to the Shelly app through virtual components.
+
+## Hardware
+
+| | |
+|---|---|
+| Controller | Dimmer 0/1-10V PM Gen3 (.23). `light:0` 0-10 V → regulator. The dimmer's relay is **not** in the power path (the load is too big). |
+| Sensor | DS18B20 on the add-on, `temperature:100`, on geyser 1's **hot outlet pipe** |
+| Grid | EM Gen3 (.21), `em1:0`, read over HTTP every 2 s |
+| Geyser 2 | Contactor on a 1 Mini Gen3 (.24), `Switch.Set` over HTTP |
+| Flat watch | The flat controller's script on .22, polled every 60 s |
+
+## How it decides
+
+Several demands are computed each 2 s tick, and the **largest wins** (`u`):
+
+| Demand | Meaning |
+|---|---|
+| `uDiv` | Diversion PI on grid power (setpoint 0 kW). Rises while exporting. |
+| `uTemp` | Tank estimate at or below **55 °C** gives **100 %**, falling to **0 % at 57 °C**. The band sits above the minimum, so the tank settles at about 56.8 °C (where standby loss balances heat in) and never holds below 55 °C. Only between 04:00 and 23:00, or always if the clock is unknown. |
+| G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads ≥ 57 °C**. The pipe can only read below the tank, so a hot reading is proof enough. |
+| G2 catch-up | 100 % (with geyser 2 switched in) after 15:00 if geyser 2 got less than `g2Min` effective minutes today and geyser 1 is ≥ 55 °C. |
+| Pasteurise | 100 % between 13:00 and 23:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
+| **Hard maximum** | At an estimate of `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, guarantees, catch-up and pasteurisation. Heating resumes below 63 °C. Geyser 2 can't heat while this is active, because it shares the regulator, so surplus is exported. |
+
+- `u` is a percentage of the **connected** element power (2 kW, or 4 kW with geyser 2 in). That keeps
+  the PI's gain the same whichever geysers are connected.
+- **Why a selector:** when exporting, diversion wins and pulls export to zero. When the tank is cold and
+  there's no surplus, the temperature band wins and imports. There are no mode switches, and the handover
+  is smooth.
+- **Anti-windup:** the temperature band has no integral, so it can't wind up. While it leads, the
+  diversion integral *tracks* `u` (back-calculation), so diversion takes over from the current output.
+  The diversion integral is also clamped where its output saturates.
+- **Output:** `u` goes through the calibrated `out.curve`, then to `Light.Set` brightness. This corrects
+  for the regulator's non-linear response, its cut-off above 0 V, and saturation below 10 V. There's
+  on/off hysteresis at the cut-off (on at 3 %, off below 1 %).
+
+### Tank estimate (outlet-pipe sensor)
+
+The pipe only shows tank temperature while hot water flows, so the script tracks an **estimate**
+(`tEst`):
+
+- **Heat in:** `u × g1Kw` (1.88 kW, measured) over a 150 L tank.
+- **Standby loss:** `lossCPerHour`.
+- **Cap:** never above `thermostatC` (90 °C, the real thermostat setting). In practice the 65 °C
+  maximum stops heating long before that.
+- **Draw correction:** a pipe rise of 1 °C within 60 s means a draw. When the pipe starts cooling, the
+  estimate is set to the pipe's peak. Draws of `drawMinS` or longer correct it either way; shorter draws
+  only raise it. The pipe reading is also a floor: the tank can't be colder than the pipe.
+
+The estimate is persisted, and on boot it's aged by the real elapsed time. If the dimmer boots
+before NTP has synced, it starts conservatively. When the clock arrives (within 10 min), it re-ages the
+stored value and keeps the higher of the two. Nothing is saved until the clock is valid, so a reboot
+can't overwrite a good value. With no clock or no stored
+value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being assumed hot. Tune
+`tank.*` from the logs. The 15:00 G1 guarantee is the backstop if the estimate drifts high.
+
+### Geyser 2
+
+| | |
+|---|---|
+| **ON** | Diversion leads, `u` ≥ 95 % for 60 s, and the estimate is ≥ 55 °C. Or the G2 catch-up is active. |
+| **OFF** | `u` ≤ 30 % for 60 s, the temperature band or G1 guarantee leads (so only geyser 1 imports), the estimate is below 53 °C, or the grid reading is unknown. |
+| **Protection** | OFF is immediate. ON needs 5 min off first. |
+| **Bumpless** | The diversion integral is halved on switch-in and doubled on switch-out. |
+| **Fail-safe** | Each ON carries `toggle_after: 300` and is re-asserted every 60 s, so the contactor drops if this script dies. |
+| **Until wired** | `g2.enabled` stays **`false`** until geyser 2 is wired: no commands and no catch-up. Otherwise the catch-up would heat geyser 1 from the grid every afternoon. |
+
+## Faults and the Shelly app
+
+| Component | Shows |
+|---|---|
+| `boolean:200` House diverter fault | OK / FAULT |
+| `text:200` House diverter faults | `OK`, or codes: `grid` (EM unreachable), `sensor` (DS18B20 missing), `clock` (no NTP), `g2` (contactor not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
+| `enum:200` House heating mode | idle / divert / temp / g1guar / g2catch / past / hot |
+| `number:200` Geyser 1 est. temp | °C |
+| `number:201` Regulator demand | % |
+| `group:200` House geysers | all of the above |
+
+- A fault must persist 60 s before it's raised.
+- **Push alerts:** in Shelly Smart Control, create a scene with the condition *House diverter fault is
+  true* and the action *Send notification*.
+- Turn on the app's device-offline notifications for .21–.24. A powered-off dimmer can't report its own
+  fault, but the flat controller will show `house`.
+
+Status JSON (read by the flat controller): `http://192.168.1.23/script/1/status`
+
+## Failure behaviour (it never latches off)
+
+| Failure | Behaviour |
+|---|---|
+| Power outage | Outputs come up **off** (`initial_state`). The script runs on startup, and the first commands are always sent and then re-asserted. A Shelly schedule also calls `Script.Start` every 5 min as a watchdog (it needs a valid clock). |
+| EM / Wi-Fi down | Diversion ramps to 0 and geyser 2 drops. The temperature band and guarantees keep running. Retried every tick, indefinitely. |
+| No clock | The temperature window is treated as open. Guarantees pause. |
+| Sensor missing | The estimate runs on the model alone. Fault `sensor`. |
+| This script dies | The light drops within `toggle_after` (120 s) and the contactor within 300 s. The schedule restarts the script. |
+| **Dimmer dead** | 0 V, so the regulator is off and **both house geysers are cold**. Manual override: if the dimmer still works, stop the script in the app and set the light to 100 %. For real cover, have an electrician fit a bypass/changeover so geyser 1 can be fed directly. |
+
+## Install
+
+1. Create the virtual components above (`Virtual.Add`) and `group:200`.
+2. `Light.SetConfig`: `transition_duration: 0.5`, `initial_state: "off"`. Keep `range_map` at `[0,100]`.
+3. Run the calibration sweep (below) and paste the result into `out.curve`.
+4. Deploy: `node tools/deploy.js 192.168.1.23 house-diverter/house-diverter.js house-diverter`.
+5. Add the watchdog schedule:
+   `Schedule.Create {"enable":true,"timespec":"0 */5 * * * *","calls":[{"method":"Script.Start","params":{"id":1}}]}`
+
+## Calibration
+
+`out.curve` was calibrated on 2026-11-14 with the house load steady. The regulator cuts off at about
+25 % brightness and reaches full power (**1.88 kW**) at 80 %, with a smooth S-shaped curve in between.
+To redo it:
+
+1. Switch off as much household load as possible, including the flat. Geyser 1 must be able to heat
+   (its thermostat closed), so don't do this right after a long heating run.
+2. Run `node tools/calibrate.js`. It takes 12–15 min, and the defaults are dimmer .23, EM .21 and
+   flat .22.
+   - It pauses both controllers (stops their scripts, disables their watchdog schedules, switches the
+     flat off) and restores them at the end, even if it aborts.
+   - Each brightness step is measured as OFF/ON/OFF. If the two OFF readings differ by more than
+     150 W (another load switched), the pair is discarded and repeated. The median of 2 good pairs
+     is kept.
+   - It aborts if power collapses at high brightness, which means geyser 1's thermostat cut out.
+3. Paste the printed `curve: [...]` into `CONFIG.out.curve`, run `npm test`, and redeploy.
+
+## Tests
+
+`npm test`: [house-diverter.test.js](house-diverter.test.js) via [harness.js](harness.js). It covers:
+- curve, window and band helpers
+- the selector, tracking, and no windup
+- the tank estimate
+- boot and persistence
+- guarantees
+- geyser 2 timing, dwell, bumpless switching, re-assert and expiry
+- output hysteresis and re-assert
+- grid loss and recovery after long outages
+- fault debounce and virtual-component publishing
+- the status endpoint
+- **≤ 4 RPC calls in flight** (Shelly's limit is 5)
+
+## Draw test (2026-11-14)
+
+A hot-water draw at about 19:34 was detected within about 15 s.
+- The pipe peaked at **59.1 °C**. It rose slowly during the draw, then kept rising for about 2 min after
+  the flow stopped. The sensor is well mounted, so the lag comes from the pipe run and the flow rate.
+- The draw ended when the pipe started cooling. The estimate moved from 60.9 to 59.1 °C.
+- The estimate had been about 1.5 °C high, because the model assumed 2 kW. The calibration measured
+  1.75 kW, and `g1Kw` is now set to that.
