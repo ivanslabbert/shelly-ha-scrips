@@ -787,3 +787,23 @@ test("G1 guarantee stands down when the pipe itself reads hot", function () {
   h.run(2);
   assert.equal(h.state.g1Guar, true);
 });
+
+test("after a power cut, no heat burst while waiting up to 60 s for the clock", function () {
+  const h = load({ kvs: { hdiv: JSON.stringify({ d: 5, t: 64, ts: T0 - 1800, e: 3, g: 0 }) } });
+  h.CONFIG.debug = false;
+  h.setPipe(61);
+  h.run(3); // no clock yet; stored estimate pending re-age
+  assert.equal(h.state.uTemp, 0, "temperature demand waits for the clock");
+  h.setSys("20:41", T0, 0);
+  h.run(1);
+  assert.ok(h.state.tEst > 63, "re-aged");
+  assert.equal(h.state.u, 0);
+});
+
+test("if the clock never comes, the conservative boot heating starts after 60 s", function () {
+  const h = load({ kvs: { hdiv: JSON.stringify({ d: 5, t: 64, ts: T0 - 1800, e: 3, g: 0 }) } });
+  h.CONFIG.debug = false;
+  h.setPipe(40);
+  h.run(31); // 62 s, still no clock
+  assert.equal(h.state.uTemp, 100);
+});

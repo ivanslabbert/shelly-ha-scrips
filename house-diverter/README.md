@@ -64,7 +64,9 @@ The pipe only shows tank temperature while hot water flows, so the script tracks
 The estimate is persisted, and on boot it's aged by the real elapsed time. If the dimmer boots
 before NTP has synced, it starts conservatively. When the clock arrives (within 10 min), it re-ages the
 stored value and keeps the higher of the two. Nothing is saved until the clock is valid, so a reboot
-can't overwrite a good value. With no clock or no stored
+can't overwrite a good value.
+While it waits (up to 60 s), the temperature demand is held off, so a power cut doesn't cause a
+short full-power burst. With no clock or no stored
 value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being assumed hot. Tune
 `tank.*` from the logs. The 15:00 G1 guarantee is the backstop if the estimate drifts high.
 
@@ -150,6 +152,14 @@ To redo it:
 - fault debounce and virtual-component publishing
 - the status endpoint
 - **≤ 4 RPC calls in flight** (Shelly's limit is 5)
+
+## Power-cut test (2026-11-14)
+
+The breaker for .21, .23 and .24 was switched off. When power returned, all three were back online
+within about 15 s. Geyser 2's contactor came up off, and the dimmer's script was running after 9 s.
+The tank estimate was re-aged from its stored value, and the system was idle with the regulator off
+about 25 s after power returned. The only flaw was a brief full-power burst before the clock synced,
+now prevented by the 60 s wait.
 
 ## Draw test (2026-11-14)
 

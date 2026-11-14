@@ -489,6 +489,9 @@ function updatePast() {
 function control(dt) {
   let tempActive = !state.timeFresh ||
     inWindow(state.minOfDay, CONFIG.win.fromMin, CONFIG.win.untilMin);
+  // Just after boot, a stored estimate may still be waiting for the clock to be
+  // re-aged: give NTP up to 60 s before trusting the conservative boot estimate.
+  if (state.kvsPendT !== null && state.nowMs < 60000) tempActive = false;
   state.uTemp = tempDemand(state.tEst, tempActive);
 
   if (state.gridFresh) {
