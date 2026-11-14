@@ -6,7 +6,7 @@ regulator.
 
 - Soaks up solar export by modulating the regulator (grid held at 0 kW). The flat geyser gets
   surplus first, see [geyser-controller](../geyser-controller/).
-- Keeps geyser 1 at **≥ 55 °C** between **04:00 and 23:00**, importing from the grid if it has to.
+- Keeps geyser 1 at **≥ 55 °C** between **04:00 and 22:00**, importing from the grid if it has to.
 - Enforces a **hard 65 °C maximum**. Geyser 1's thermostat is set to **90 °C**, so this software limit
   is what stops the tank overheating on sunny days.
 - **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days.
@@ -30,10 +30,10 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 | Demand | Meaning |
 |---|---|
 | `uDiv` | Diversion PI on grid power (setpoint 0 kW). Rises while exporting. |
-| `uTemp` | Tank estimate at or below **55 °C** gives **100 %**, falling to **0 % at 57 °C**. The band sits above the minimum, so the tank settles at about 56.8 °C (where standby loss balances heat in) and never holds below 55 °C. Only between 04:00 and 23:00, or always if the clock is unknown. |
+| `uTemp` | Tank estimate at or below **55 °C** gives **100 %**, falling to **0 % at 57 °C**. The band sits above the minimum, so the tank settles at about 56.8 °C (where standby loss balances heat in) and never holds below 55 °C. Only between 04:00 and 22:00, or always if the clock is unknown. |
 | G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads ≥ 57 °C**. The pipe can only read below the tank, so a hot reading is proof enough. |
 | G2 catch-up | 100 % (with geyser 2 switched in) after 15:00 if geyser 2 got less than `g2Min` effective minutes today and geyser 1 is ≥ 55 °C. |
-| Pasteurise | 100 % between 13:00 and 23:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
+| Pasteurise | 100 % between 13:00 and 22:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
 | **Hard maximum** | At an estimate of `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, guarantees, catch-up and pasteurisation. Heating resumes below 63 °C. Geyser 2 can't heat while this is active, because it shares the regulator, so surplus is exported. |
 
 - `u` is a percentage of the **connected** element power (2 kW, or 4 kW with geyser 2 in). That keeps

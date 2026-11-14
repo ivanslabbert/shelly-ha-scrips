@@ -128,8 +128,8 @@ test("no windup: after a sunny spell, import pulls the output down fast", functi
   assert.equal(h.state.u, 0);
 });
 
-test("temperature band is off outside 04:00-23:00 and on when the clock is unknown", function () {
-  let h = fresh("23:00");
+test("temperature band is off outside 04:00-22:00 and on when the clock is unknown", function () {
+  let h = fresh("22:00");
   h.state.tEst = 50;
   h.setPipe(30);
   h.setGrid(500);
@@ -343,7 +343,7 @@ test("G1 guarantee forces 100 % after 15:00 when today's heat is short", functio
   assert.equal(h.state.src, "g1guar");
 });
 
-test("G1 guarantee ends once the energy is met, and is off at 23:00 / without clock", function () {
+test("G1 guarantee ends once the energy is met, and is off at 22:00 / without clock", function () {
   let h = fresh("15:00");
   hot(h);
   h.run(1);
@@ -351,7 +351,7 @@ test("G1 guarantee ends once the energy is met, and is off at 23:00 / without cl
   h.run(1);
   assert.equal(h.state.g1Guar, false);
 
-  h = fresh("23:00");
+  h = fresh("22:00");
   hot(h);
   h.run(1);
   assert.equal(h.state.g1Guar, false);
@@ -806,4 +806,18 @@ test("if the clock never comes, the conservative boot heating starts after 60 s"
   h.setPipe(40);
   h.run(31); // 62 s, still no clock
   assert.equal(h.state.uTemp, 100);
+});
+
+test("minimum temperature is kept until 21:59 and released at 22:00", function () {
+  let h = fresh("21:59");
+  h.setPipe(30);
+  h.state.tEst = 54;
+  h.setGrid(300);
+  h.run(1);
+  assert.equal(h.state.uTemp, 100);
+  h = fresh("22:00");
+  h.setPipe(30);
+  h.state.tEst = 54;
+  h.run(1);
+  assert.equal(h.state.uTemp, 0);
 });

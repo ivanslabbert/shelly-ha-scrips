@@ -80,11 +80,11 @@ let CONFIG = {
     targetC: 60,
     everyDays: 7,
     fromMin: 780,   // 13:00 — afternoon, so morning solar gets the first go
-    untilMin: 1380, // 23:00
+    untilMin: 1320, // 22:00 (night: no grid heating)
   },
 
   // ---- Grid-heating window (local minutes of day) ---------------------------
-  win: { fromMin: 240, untilMin: 1380 }, // 04:00 .. 23:00
+  win: { fromMin: 240, untilMin: 1320 }, // 04:00 .. 22:00
 
   // ---- Daily guarantees ------------------------------------------------------
   guar: {
