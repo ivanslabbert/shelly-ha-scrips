@@ -97,6 +97,7 @@ function load() {
       " setRelay: setRelay, tick: tick, start: start," +
       " onStartupElapsed: onStartupElapsed, checkConfig: checkConfig," +
       " decide: decide, cycleWanted: cycleWanted, inDaylight: inDaylight," +
+      " detectFull: detectFull, updateProxy: updateProxy, markFull: markFull," +
       " fetchHouse: fetchHouse, onHouse: onHouse, fetchRemote: fetchRemote," +
       " trackOnTime: trackOnTime, updateFaults: updateFaults," +
       " serviceMisc: serviceMisc, writeKvs: writeKvs };"
@@ -125,6 +126,9 @@ function load() {
     onStartupElapsed: api.onStartupElapsed,
     checkConfig: api.checkConfig,
     decide: api.decide,
+    detectFull: api.detectFull,
+    updateProxy: api.updateProxy,
+    markFull: api.markFull,
     cycleWanted: api.cycleWanted,
     inDaylight: api.inDaylight,
     fetchHouse: api.fetchHouse,

@@ -33,7 +33,7 @@ chattering when turning it on uses up the very surplus that triggered it.
 | Rule | When | Relay |
 |---|---|---|
 | **Solar** | Daylight (`daylight`, 06:00–19:30), **available surplus ≥ `power.solarOnKw` (2 kW)**. Available = grid export + house diverter `kw`. | ON. Holds while import ≤ `power.importCapKw` (1 kW); sheds after `importCapDebounceTicks` above it. |
-| **One cycle** | From 15:00 to 22:00 (`cycle`), if relay on-time today is below `reachedOnMin` (90 min ≈ 4.5 kWh) | ON from the grid, ignoring the import cap, until on-time reaches `reachedOnMin`. Then OFF. |
+| **One cycle** | From 15:00 to 22:00 (`cycle`), if the tank hasn't been seen **full** today | ON from the grid, ignoring the import cap, **until the thermostat cuts out** (detected, see below). Capped at `cycle.maxMin` (180 min, a full 150 L reheat from cold). Then OFF. |
 | **Night / otherwise** | Anything else | OFF. No grid heating at night. |
 | **No clock** | No NTP (e.g. internet down after an outage) | ON, like a plain thermostat geyser, so it can't lock off. |
 | **No demand** | Thermostat mode only (`thermostat: true`), input OFF | OFF immediately. |
@@ -42,9 +42,27 @@ Precedence each tick: no demand → off; else **cycle** → on; else **no clock*
 grid unknown → off; else import cap → off; else solar → on; else hold if it's already on *for
 solar*; else off.
 
-On-time counts while the relay is on, even if the thermostat has opened. A tank that solar has
-already filled therefore counts as heated, and the cycle doesn't run. Two people use roughly
-100–150 L a day, so one 90-minute top-up on 3 kW is plenty. Adjust `reachedOnMin` if needed.
+### Detecting a full tank without a thermostat input
+
+The flat's own load is visible on the grid. The script tracks a load proxy, `grid − house diversion`,
+using the raw (unsmoothed) EM reading.
+
+| Event | Meaning |
+|---|---|
+| Relay closes, proxy rises by about 3 kW | The element is heating. |
+| Relay closes, proxy rises by less than 1 kW (2 readings) | The thermostat is already open, so the **tank is full**. |
+| Relay on for 2 min or more, proxy drops by 2.1 kW or more and stays down for 2 readings | Possible cut-out. **Probe:** the relay goes off for about 40 s. If the proxy drops a *further* 3 kW, the element was still drawing (a cloud or another load caused the drop) and heating resumes, bypassing the dwell. If there's no further change, the **tank is full**. |
+
+Once the tank is full, the cycle is done for the day. Solar may retry after `detect.refillHoldMs`
+(1 h), to reheat after showers or a wash. If the tank is still full, the switch-on check notices
+within a minute.
+
+**Sizing (150 L, about 60 °C).** A normal day for 2 people is about 85 L of hot water, or about 6 kWh
+including standby loss. A wash day with a warm load in the large top loader is about 145 L, or about
+9 kWh. A full tank holds about 7.3 kWh, so heating until full once a day covers evening and morning
+showers plus a wash. A full reheat from cold takes about 2.5 h at 3 kW, which is why the cycle is
+capped at 3 h. With `detect.enabled: false`, the old fixed rule applies instead: relay on for
+`reachedOnMin` (90 min) counts as hot.
 
 ## Persistence & startup
 
@@ -92,9 +110,10 @@ The rest:
 | `switchId`, `inputId` | Component ids on this device. |
 | `sampleMs`, `startupDelayMs`, `minDwellMs` | Loop interval, boot guard, anti-chatter dwell. |
 | `importCapDebounceTicks` | Ticks the import cap must hold before shedding. |
-| `kvsKey` | KVS key for the persisted state (`{day, reached, onS}`). |
+| `kvsKey` | KVS key for the persisted state (`{day, reached, onS, cyc}`). |
 | `house.url`, `house.maxAgeMs` | House diverter status endpoint and its freshness limit. |
-| `thermostat`, `reachedOnMin`, `onTimeSaveMs` | Blind mode and the on-time "reached" rule. |
+| `thermostat`, `onTimeSaveMs` | Blind mode; how often on-time is persisted. |
+| `detect.*` | Full-tank detection: step size (`stepFrac`), "no load" threshold (`noneFrac`), settle time (`minOnMs`), solar retry hold (`refillHoldMs`). `reachedOnMin` applies only when detection is off. |
 | `vc.*`, `faultDelayMs` | Virtual-component ids for fault reporting and the fault debounce. |
 
 ## My setup (flat geyser)

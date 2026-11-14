@@ -208,23 +208,97 @@ test("sunny day: on with surplus, holds, sheds after the debounce when the sun f
   assert.equal(h.lastSwitch(), false);
 });
 
-test("cloudy day: one cycle from 15:00 until the on-time target, then off", function () {
+test("cloudy day: one cycle from 15:00 until the thermostat cuts out (detected), then off", function () {
   const h = fresh();
   primeClock(h, "15:00");
+  h.setHttpFor("http://192.168.1.23/script/1/status", 200, JSON.stringify({ kw: 0 }));
   h.state.reachedToday = false;
-  h.state.onS = 80 * 60; // 80 min of solar earlier: 10 min short
   h.setSwitch(false);
-  seedGrid(h, 3500); // importing — the cycle ignores the cap
-  h.tick();
-  assert.equal(h.lastSwitch(), true);
+  const grid = function (w) { h.setHttpOk(200, JSON.stringify({ act_power: w })); };
+  const run = function (n) {
+    for (let i = 0; i < n; i++) {
+      h.tick();
+      h.setSwitch(h.state.relayOn); // the relay follows the command, like the device
+    }
+  };
+  grid(500);
+  run(4); // relay closes for the cycle; baseline sampled
+  assert.equal(h.state.relayOn, true);
   assert.equal(h.state.onReason, "cycle");
-  h.setSwitch(true);
-  for (let i = 0; i < 61; i++) {
-    h.state.gridTs = h.state.nowMs + 10000;
-    h.tick();
-  }
-  assert.equal(h.state.reachedToday, true);
-  assert.equal(h.lastSwitch(), false, "off after topping up to 90 min");
+  grid(3500); // element drawing 3 kW
+  run(20);
+  assert.equal(h.state.reachedToday, false, "still heating");
+  grid(500); // thermostat opens: load drops 3 kW
+  run(12);
+  assert.equal(h.state.reachedToday, true, "full detected via probe");
+  assert.equal(h.state.relayOn, false, "cycle over");
+});
+
+test("cycle: a passing cloud is not mistaken for cut-out (probe sees the element drawing)", function () {
+  const h = fresh();
+  primeClock(h, "15:00");
+  h.setHttpFor("http://192.168.1.23/script/1/status", 200, JSON.stringify({ kw: 0 }));
+  h.state.reachedToday = false;
+  h.setSwitch(false);
+  let load = 0; // flat element drawing?
+  let base = 500;
+  const run = function (n) {
+    for (let i = 0; i < n; i++) {
+      h.setHttpOk(200, JSON.stringify({ act_power: base + (h.state.relayOn ? load : 0) }));
+      h.tick();
+      h.setSwitch(h.state.relayOn);
+    }
+  };
+  load = 3000;
+  run(20); // heating
+  base = -2500; // sun breaks through: 3 kW more export, element still drawing
+  run(14);
+  assert.equal(h.state.reachedToday, false, "not marked full");
+  assert.equal(h.state.relayOn, true, "heating resumed after the probe");
+});
+
+test("switch-on with no load rise means the tank is already full", function () {
+  const h = fresh();
+  primeClock(h, "15:00");
+  h.setHttpFor("http://192.168.1.23/script/1/status", 200, JSON.stringify({ kw: 0 }));
+  h.state.reachedToday = false;
+  h.setSwitch(false);
+  h.setHttpOk(200, JSON.stringify({ act_power: 400 })); // nothing changes when the relay closes
+  primeClock(h, "14:58"); // before the cycle: establish a grid baseline
+  for (let i = 0; i < 4; i++) h.tick();
+  primeClock(h, "15:00");
+  for (let i = 0; i < 6; i++) { h.tick(); h.setSwitch(h.state.relayOn); }
+  assert.equal(h.state.reachedToday, true, "detected within ~1 min");
+  for (let i = 0; i < 10; i++) { h.tick(); h.setSwitch(h.state.relayOn); }
+  assert.equal(h.state.relayOn, false, "off once the 2-min dwell allows (element wasn't drawing anyway)");
+});
+
+test("cycle is capped at cycle.maxMin of relay time", function () {
+  const h = fresh();
+  assert.equal(h.cycleWanted(ctx({ minOfDay: 960, cycleOnS: 179 * 60 })), true);
+  assert.equal(h.cycleWanted(ctx({ minOfDay: 960, cycleOnS: 180 * 60 })), false);
+});
+
+test("after 'full', solar may retry only after the refill hold", function () {
+  const h = fresh();
+  assert.equal(h.decide(ctx({ minOfDay: 700, kWexport: 3, reachedTemp: true, refillOk: false }), false, false, "").on, false);
+  assert.equal(h.decide(ctx({ minOfDay: 700, kWexport: 3, reachedTemp: true, refillOk: true }), false, false, "").on, true);
+});
+
+test("cycle time is persisted and restored; reset daily", function () {
+  const h = fresh();
+  h.state.cycleOnS = 1234;
+  h.writeKvs();
+  const saved = JSON.parse(h.kvsSets[h.kvsSets.length - 1].value);
+  assert.equal(saved.cyc, 1234);
+  const h2 = fresh();
+  h2.putKvs("geyser_flat_state", JSON.stringify({ day: 7, reached: false, onS: 0, cyc: 600 }));
+  h2.loadState();
+  assert.equal(h2.state.cycleOnS, 600);
+  h2.state.reachedDay = 7;
+  h2.state.localDay = 8;
+  h2.reconcileDay();
+  assert.equal(h2.state.cycleOnS, 0);
 });
 
 test("evening and night: no grid heating at all", function () {
@@ -468,8 +542,9 @@ test("blind mode assumes demand regardless of the input", function () {
   assert.equal(h.state.demandValid, false, "never infers 'reached' from the input");
 });
 
-test("blind mode: 90 min of relay on-time marks the tank hot today", function () {
+test("detection disabled: 90 min of relay on-time marks the tank hot today", function () {
   const h = fresh();
+  h.CONFIG.detect.enabled = false;
   primeClock(h, "12:00");
   h.setSwitch(true);
   h.state.relayOn = true;

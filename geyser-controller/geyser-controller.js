@@ -15,9 +15,13 @@
 // Policy (2 people: one full heat-up a day is plenty):
 //   SOLAR   in daylight (06:00-19:30), ON when available surplus >= 2 kW; stays
 //           ON while import <= 1 kW, sheds (debounced) when the sun fades.
-//   CYCLE   from 15:00, if solar heating today is short of reachedOnMin of relay
-//           on-time, ONE grid heat-up tops it up to reachedOnMin, then OFF
-//           (window ends 22:00).
+//   CYCLE   from 15:00, if the tank has not been seen FULL today, ONE grid
+//           heat-up runs until the thermostat cuts out (tank full), capped at
+//           cycle.maxMin; window ends 22:00.
+//   FULL    blind thermostat cut-out detection from the grid: the flat's load
+//           proxy (grid - house diversion) must rise ~3 kW when the relay closes
+//           (no rise -> already full); a ~3 kW drop while on triggers a short
+//           relay-off probe (no further change -> full; else a cloud -> resume).
 //   OFF     otherwise — including all night.
 //   NO CLOCK (no NTP after an outage): heats like a plain thermostat geyser
 //           (import cap suspended) so it can never lock off.
@@ -60,8 +64,7 @@ let CONFIG = {
   // false = blind: input:0 can't read the thermostat. Demand is assumed and
   // "reached temperature today" = relay on for reachedOnMin since resetHour.
   thermostat: false,
-  reachedOnMin: 90,      // relay minutes = "hot enough today" (~4.5 kWh); the
-                         // afternoon cycle tops up to this
+  reachedOnMin: 90,      // only if detect.enabled is false: relay minutes = hot today
   onTimeSaveMs: 600000,  // persist the on-time at most every 10 min while on
 
   // ---- POWER SETTINGS (kW) -------------------------------------------------
@@ -76,7 +79,16 @@ let CONFIG = {
 
   // ---- Time windows (local minutes of day) --------------------------------
   daylight: { fromMin: 360, untilMin: 1170 }, // 06:00-19:30: solar heating allowed
-  cycle: { fromMin: 900, untilMin: 1320 },    // 15:00-22:00: one grid heat-up if short
+  cycle: { fromMin: 900, untilMin: 1320, maxMin: 180 }, // 15:00-22:00, until full, max 3 h
+
+  // ---- Blind thermostat cut-out detection (tank full) -----------------------
+  detect: {
+    enabled: true,
+    stepFrac: 0.7,         // load step >= stepFrac x geyserKw = element switched
+    noneFrac: 0.33,        // change <  noneFrac x geyserKw = element not drawing
+    minOnMs: 120000,       // ignore drops in the first 2 min after switching on
+    refillHoldMs: 3600000, // after "full", solar may retry (reheat after use) in 1 h
+  },
   resetHour: 4, // local hour at which the daily on-time / "reached" flag resets
 
   // ---- Components on this device -----------------------------------------
@@ -132,6 +144,22 @@ let state = {
   lastSwitchMs: -100000000, // far past so the first switch is never dwell-blocked
   importCapStreak: 0,
   onReason: "",      // why the relay is on: solar | cycle | noclock
+  gridRaw: 0.0,      // unsmoothed grid W, for step detection
+  rawTs: 0,          // nowMs of the last raw grid sample
+  proxy: null,       // flat load proxy kW = grid - house diversion (latest sample)
+  lastProxy: null,
+  proxySeenTs: 0,
+  dropCount: 0,
+  onAtMs: 0,
+  preOnProxy: null,
+  onCheck: false,
+  onSamples: 0,
+  probing: false,
+  probeBase: 0,
+  probeSamples: 0,
+  probeResume: false, // probe said "still drawing": switch back on, bypassing dwell
+  fullAtMs: -100000000,
+  cycleOnS: 0,       // relay seconds spent in the afternoon cycle today (persisted)
 
   // house diverter
   houseKw: 0.0,
@@ -216,17 +244,19 @@ function decideOff(ctx) {
 // The one afternoon grid heat-up: wanted while today's on-time is short.
 function cycleWanted(ctx) {
   return ctx.demand && ctx.timeFresh && !ctx.reachedTemp &&
+    !(ctx.cycleOnS >= CONFIG.cycle.maxMin * 60) &&
     inWindow(ctx.minOfDay, CONFIG.cycle.fromMin, CONFIG.cycle.untilMin);
 }
 
 // Full decision. Returns {on, force, reason}; capOff = debounced import cap.
 function decide(ctx, capOff, relayOn, onReason) {
   if (!ctx.demand) return { on: false, force: true, reason: "" };   // satisfied tank
+  if (ctx.probing) return { on: false, force: true, reason: "" };  // cut-out probe
   if (cycleWanted(ctx)) return { on: true, force: false, reason: "cycle" };
   if (!ctx.timeFresh) return { on: true, force: false, reason: "noclock" };
   if (!inDaylight(ctx) || !ctx.gridFresh) return { on: false, force: false, reason: "" };
   if (capOff) return { on: false, force: false, reason: "" };
-  if (decideOn(ctx)) return { on: true, force: false, reason: "solar" };
+  if (decideOn(ctx) && ctx.refillOk !== false) return { on: true, force: false, reason: "solar" };
   if (relayOn && onReason === "solar") return { on: true, force: false, reason: "solar" }; // hold
   return { on: false, force: false, reason: "" };
 }
@@ -315,6 +345,8 @@ function onGrid(result, ec, em) {
   if (!st || typeof st.act_power !== "number") { log("EM no act_power"); return; }
 
   let raw = st.act_power * CONFIG.em.scale;
+  state.gridRaw = raw;
+  state.rawTs = state.nowMs;
   if (!state.gridFresh) {
     state.gridW = raw; // (re)seed the EMA after a cold start or staleness gap
   } else {
@@ -375,6 +407,7 @@ function onKvsLoad(res, ec, em) {
       state.reachedDay = v.day;
       state.reachedToday = (v.reached === true);
       state.onS = (typeof v.onS === "number") ? v.onS : 0;
+      state.cycleOnS = (typeof v.cyc === "number") ? v.cyc : 0;
     }
   }
   state.kvsLoaded = true;
@@ -391,6 +424,7 @@ function writeKvs() {
   state.kvsDirty = false;
   let value = JSON.stringify({
     day: state.reachedDay, reached: state.reachedToday, onS: Math.round(state.onS),
+    cyc: Math.round(state.cycleOnS),
   });
   state.miscInFlight = true;
   state.miscReqMs = state.nowMs;
@@ -459,20 +493,107 @@ function updateFaults() {
 // ---- Blind "reached today" from relay on-time --------------------------------
 
 function trackOnTime() {
-  if (state.relayOn) state.onS += CONFIG.sampleMs / 1000;
+  let dt = CONFIG.sampleMs / 1000;
+  if (state.relayOn) state.onS += dt;
+  if (state.relayOn && state.onReason === "cycle") state.cycleOnS += dt;
   if (CONFIG.thermostat || !state.kvsLoaded) {
     state.wasOn = state.relayOn;
     return;
   }
-  if (!state.reachedToday && state.onS >= CONFIG.reachedOnMin * 60) {
-    state.reachedToday = true;
-    saveState();
-    log("on-time reached " + CONFIG.reachedOnMin + " min -> hot today");
+  if (!CONFIG.detect.enabled && !state.reachedToday && state.onS >= CONFIG.reachedOnMin * 60) {
+    markFull("on-time " + CONFIG.reachedOnMin + " min");
   } else if ((state.wasOn && !state.relayOn) ||
              (state.relayOn && (state.nowMs - state.onSavedMs) >= CONFIG.onTimeSaveMs)) {
     saveState();
   }
   state.wasOn = state.relayOn;
+}
+
+// Tank seen full today (thermostat open) -> no cycle; solar may retry later.
+function markFull(why) {
+  state.fullAtMs = state.nowMs;
+  state.probing = false;
+  state.onCheck = false;
+  if (!state.reachedToday) {
+    state.reachedToday = true;
+    saveState();
+  }
+  log("tank full (" + why + ")");
+}
+
+// Flat-load proxy from the newest raw grid sample. True when a new sample arrived.
+function updateProxy() {
+  if (!state.gridFresh || state.rawTs === state.proxySeenTs) return false;
+  state.proxySeenTs = state.rawTs;
+  state.lastProxy = state.proxy;
+  state.proxy = state.gridRaw / 1000.0 - (state.houseFresh ? state.houseKw : 0.0);
+  return true;
+}
+
+// Blind thermostat cut-out detection, called once per tick after the relay
+// decision has been applied. justOn = the relay closed this tick.
+function detectFull(newSample, justOn) {
+  let c = CONFIG.detect;
+  if (!c.enabled || CONFIG.thermostat) return;
+  let step = c.stepFrac * CONFIG.power.geyserKw;
+  let none = c.noneFrac * CONFIG.power.geyserKw;
+
+  if (justOn) {
+    state.onAtMs = state.nowMs;
+    state.preOnProxy = state.proxy;
+    state.onCheck = state.proxy !== null;
+    state.onSamples = 0;
+    state.dropCount = 0;
+    return;
+  }
+  if (!newSample || state.proxy === null) return;
+
+  if (state.probing) {
+    state.probeSamples++;
+    let fell = state.probeBase - state.proxy; // switching off a drawing element drops it
+    if (fell >= step) {
+      state.probing = false; // it WAS drawing: a cloud / other load fooled us
+      state.probeResume = true;
+      log("probe: element was drawing -> resume");
+    } else if (state.probeSamples >= 2) {
+      if (fell < none) {
+        markFull("probe");
+      } else {
+        state.probing = false; // inconclusive -> resume
+        state.probeResume = true;
+      }
+    }
+    return;
+  }
+  if (!state.relayOn) return;
+
+  if (state.onCheck) {
+    state.onSamples++;
+    let rose = state.proxy - state.preOnProxy;
+    if (rose >= step) {
+      state.onCheck = false; // drawing: heating
+    } else if (state.onSamples >= 2) {
+      state.onCheck = false;
+      if (rose < none) markFull("no load at switch-on");
+    }
+    return;
+  }
+
+  if (state.nowMs - state.onAtMs < c.minOnMs) return;
+  if (state.dropCount === 0) {
+    if (state.lastProxy !== null && state.lastProxy - state.proxy >= step) {
+      state.dropCount = 1;
+      state.probeBase = state.proxy;
+    }
+  } else if (state.probeBase - state.proxy > -none) {
+    state.probing = true; // drop held for a second sample: probe next tick
+    state.dropCount = 0;
+    state.probeBase = state.proxy;
+    state.probeSamples = 0;
+    log("load dropped ~" + CONFIG.power.geyserKw + " kW -> probing");
+  } else {
+    state.dropCount = 0; // bounced back: transient
+  }
 }
 
 // New local day -> clear the "reached temp" memory (write-on-change only).
@@ -481,6 +602,7 @@ function reconcileDay() {
     state.reachedDay = state.localDay;
     state.reachedToday = false;
     state.onS = 0;
+    state.cycleOnS = 0;
     saveState();
     log("daily reset, day=" + state.localDay);
   }
@@ -536,6 +658,7 @@ function tick() {
   if (state.kvsLoaded && state.timeFresh) reconcileDay();
 
   trackOnTime();
+  let newSample = updateProxy();
 
   let kw = computeKW(state.gridW, state.houseFresh ? state.houseKw : 0.0);
   let ctx = {
@@ -546,6 +669,10 @@ function tick() {
     reachedTemp: state.reachedToday,
     timeFresh: state.timeFresh,
     gridFresh: state.gridFresh,
+    cycleOnS: state.cycleOnS,
+    probing: state.probing,
+    refillOk: !state.reachedToday ||
+      (state.nowMs - state.fullAtMs) >= CONFIG.detect.refillHoldMs,
   };
 
   // Debounce the import cap so a brief spike from another load doesn't shed heat.
@@ -558,10 +685,13 @@ function tick() {
 
   let d = decide(ctx, importCapOff, state.relayOn, state.onReason);
   let desired = d.on;
-  let force = d.force;
+  let force = d.force || (d.on && state.probeResume);
+  if (!d.on || state.relayOn) state.probeResume = false;
   state.onReason = d.on ? d.reason : "";
 
+  let wasOnBefore = state.relayOn;
   setRelay(desired, force);
+  detectFull(newSample, !wasOnBefore && state.relayOn);
 
   // Only trust the input for the daily flag after the startup guard.
   if (state.bootGuardDone && state.kvsLoaded && state.demandValid) recordReached();
