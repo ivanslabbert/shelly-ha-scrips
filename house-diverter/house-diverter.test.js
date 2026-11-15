@@ -52,16 +52,38 @@ test("inWindow handles normal and midnight-wrapping windows", function () {
   assert.equal(h.inWindow(600, 1380, 240), false);
 });
 
-test("tempDemand: full power at or below minC, band above it", function () {
-  const h = fresh();
-  assert.equal(h.tempDemand(58, true), 0);
-  assert.equal(h.tempDemand(57, true), 0);
-  assert.equal(h.tempDemand(56, true), 50);
-  assert.equal(h.tempDemand(55, true), 100);
-  assert.equal(h.tempDemand(54.9, true), 100);
-  assert.equal(h.tempDemand(40, true), 100);
+test("tempDemand: P with loss feed-forward around the 55 °C day setpoint", function () {
+  const h = fresh("12:00");
+  h.readClock();
+  const u0 = h.u0(55);
+  near(u0, 70 / 1880 * 100, 0.01); // 2 W/K x 35 K / 1.88 kW
+  near(h.tempDemand(55, true), u0, 1e-9, "outputs exactly the loss at SP");
+  assert.equal(h.tempDemand(55 + 2 * u0 / 100 + 0.01, true), 0, "0 % just above SP");
+  near(h.tempDemand(54, true), u0 + 50, 1e-9);
+  assert.equal(h.tempDemand(53, true), 100);
   assert.equal(h.tempDemand(40, false), 0);
   assert.equal(h.tempDemand(null, true), 0);
+});
+
+test("setpoint schedule: 50 °C 04:00-10:00 and 20:00-22:00, 55 °C 10:00-20:00", function () {
+  const h = fresh();
+  const at = function (t) { h.setSys(t, T0, 0); h.readClock(); return h.setpoint(); };
+  assert.equal(at("04:00"), 50);
+  assert.equal(at("09:59"), 50);
+  assert.equal(at("10:00"), 55);
+  assert.equal(at("19:59"), 55);
+  assert.equal(at("20:00"), 50);
+  assert.equal(at("21:59"), 50);
+  h.clearSys();
+  h.readClock();
+  assert.equal(h.setpoint(), 55, "unknown clock -> highest setpoint");
+});
+
+test("static loss model: UA x (T - ambient)", function () {
+  const h = fresh();
+  near(h.lossKw(55), 0.070, 1e-9);
+  near(h.lossKw(50), 0.060, 1e-9);
+  assert.equal(h.lossKw(10), 0, "never negative");
 });
 
 test("divStep rises on export and holds the integral at saturation", function () {
@@ -102,10 +124,9 @@ test("temperature band leads when the tank is cold and nothing is exported", fun
 
 test("while temp leads the diversion integral tracks u (bumpless handover)", function () {
   const h = fresh("12:00");
-  h.state.tEst = 56; // uTemp = 50
+  h.state.tEst = 55 - (50 - h.u0(55)) / 50; // uTemp = 50
   h.setPipe(30);
-  h.CONFIG.tank.litres = 1e9; // freeze the estimate for this test
-  h.CONFIG.tank.lossCPerHour = 0;
+  h.CONFIG.tank.litres = 1e9; // freeze the estimate (keeps the loss feed-forward)
   h.setGrid(0); // grid at setpoint
   h.run(20);
   assert.equal(h.state.src, "temp");
@@ -143,7 +164,7 @@ test("temperature band is off outside 04:00-22:00 and on when the clock is unkno
   assert.equal(h.state.uTemp, 0);
 
   h = fresh("04:00");
-  h.state.tEst = 50;
+  h.state.tEst = 45; // below the 50 °C morning setpoint
   h.setPipe(30);
   h.run(1);
   assert.equal(h.state.uTemp, 100);
@@ -160,13 +181,23 @@ test("temperature band is off outside 04:00-22:00 and on when the clock is unkno
 //  Tank estimate
 // ===========================================================================
 
-test("tank model: 1 h at full power on 150 L adds g1Kw*3600/(150*4.186) °C minus loss", function () {
+test("tank model: 1 h at full power on 150 L adds g1Kw*3600/(150*4.186) °C", function () {
   const h = fresh();
+  h.CONFIG.tank.uaWK = 0;
   h.state.tEst = 40;
   h.state.u = 100;
   h.state.tPipe = null;
   for (let i = 0; i < 1800; i++) h.updateTank(2);
-  near(h.state.tEst, 40 + h.CONFIG.g1Kw * 3600 / (150 * 4.186) - 1.0, 0.05);
+  near(h.state.tEst, 40 + h.CONFIG.g1Kw * 3600 / (150 * 4.186), 0.05);
+});
+
+test("tank model: 1 h of standby at 55 °C loses ~0.4 °C (70 W)", function () {
+  const h = fresh();
+  h.state.tEst = 55;
+  h.state.u = 0;
+  h.state.tPipe = null;
+  for (let i = 0; i < 1800; i++) h.updateTank(2);
+  near(55 - h.state.tEst, h.lossCph(55), 0.01);
 });
 
 test("tank model never exceeds the thermostat cut-out", function () {
@@ -243,7 +274,7 @@ test("boot with KVS and a clock ages the stored estimate by elapsed time", funct
   const h = load({ kvs: { hdiv: JSON.stringify({ d: 5, t: 60, ts: T0 - 5 * 3600, e: 1, g: 2 }) } });
   h.setSys("12:00", T0, 0);
   h.onKvsLoad({ value: h.kvs.hdiv }, 0, "");
-  near(h.state.tEst, 55, 0.01);
+  near(h.state.tEst, 60 - h.lossCph(60) * 5, 0.01);
   assert.equal(h.state.accDay, 5);
   assert.equal(h.state.g1Kwh, 1);
 });
@@ -683,19 +714,16 @@ test("start() sets exactly one repeating timer and registers the endpoint", func
   assert.equal(typeof h.endpoints.status, "function");
 });
 
-test("steady state settles above the 55 °C minimum (standby loss balanced by the band)", function () {
-  const h = fresh("12:00");
-  h.setPipe(null); // model only
-  h.state.tEst = 50;
-  h.setGrid(300); // no surplus: temperature band alone
-  h.run(6 * 1800); // 6 h
-  assert.ok(h.state.tEst > 55.5, "settled at " + h.state.tEst);
-  assert.ok(h.state.tEst < 57, "settled at " + h.state.tEst);
+test("steady state settles exactly at the setpoint (55 °C day, 50 °C morning)", function () {
+  for (const c of [["12:00", 55], ["06:00", 50]]) {
+    const h = fresh(c[0]);
+    h.setPipe(null); // model only
+    h.state.tEst = 45;
+    h.setGrid(300); // no surplus: temperature controller alone
+    h.run(3 * 1800); // 3 h
+    near(h.state.tEst, c[1], 0.05, "settled at " + h.state.tEst);
+  }
 });
-
-// ===========================================================================
-//  Hard maximum and pasteurisation (geyser 1 thermostat is at 90 °C)
-// ===========================================================================
 
 test("hard maximum stops all heating, even with surplus, and resumes below max - 2", function () {
   const h = fresh("12:00");
@@ -780,7 +808,7 @@ test("pasteurisation history: unknown starts now; reaching 60 °C resets it; per
 test("G1 guarantee stands down when the pipe itself reads hot", function () {
   const h = fresh("16:00");
   h.state.tEst = 60;
-  h.setPipe(58); // measured >= minC + bandC
+  h.setPipe(58); // measured >= the setpoint
   h.setGrid(500);
   h.run(2);
   assert.equal(h.state.g1Guar, false);
@@ -812,13 +840,13 @@ test("if the clock never comes, the conservative boot heating starts after 60 s"
 test("minimum temperature is kept until 21:59 and released at 22:00", function () {
   let h = fresh("21:59");
   h.setPipe(30);
-  h.state.tEst = 54;
+  h.state.tEst = 45; // below the 50 °C evening setpoint
   h.setGrid(300);
   h.run(1);
   assert.equal(h.state.uTemp, 100);
   h = fresh("22:00");
   h.setPipe(30);
-  h.state.tEst = 54;
+  h.state.tEst = 45;
   h.run(1);
   assert.equal(h.state.uTemp, 0);
 });
@@ -826,11 +854,11 @@ test("minimum temperature is kept until 21:59 and released at 22:00", function (
 test("a command the light silently ignores is detected, resent, and faulted", function () {
   const h = fresh("12:00", { ignoreFraction: true });
   h.CONFIG.out.wholeSteps = false; // reproduce the 2026-11-15 failure
-  h.state.tEst = 56.8; // uTemp ~10 % -> fractional brightness
+  h.state.tEst = 54.8; // uTemp ~14 % -> fractional brightness
   h.setPipe(30);
   h.setGrid(300);
   h.CONFIG.tank.litres = 1e9; // hold the estimate still
-  h.CONFIG.tank.lossCPerHour = 0;
+  h.CONFIG.tank.uaWK = 0;
   h.setStatus("light:0", { output: true, brightness: 80 }); // stuck at full
   h.run(40);
   assert.equal(h.state.lightBad, true);
@@ -839,11 +867,11 @@ test("a command the light silently ignores is detected, resent, and faulted", fu
 
 test("with wholeSteps the light follows the command (no mismatch)", function () {
   const h = fresh("12:00", { ignoreFraction: true });
-  h.state.tEst = 56.8;
+  h.state.tEst = 54.8;
   h.setPipe(30);
   h.setGrid(300);
   h.CONFIG.tank.litres = 1e9;
-  h.CONFIG.tank.lossCPerHour = 0;
+  h.CONFIG.tank.uaWK = 0;
   h.setStatus("light:0", { output: true, brightness: 80 });
   h.run(40);
   assert.equal(h.state.lightBad, false);

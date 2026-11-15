@@ -6,7 +6,8 @@ regulator.
 
 - Soaks up solar export by modulating the regulator (grid held at 0 kW). The flat geyser gets
   surplus first, see [geyser-controller](../geyser-controller/).
-- Keeps geyser 1 at **≥ 55 °C** between **04:00 and 22:00**, importing from the grid if it has to.
+- Keeps geyser 1 at a **scheduled setpoint**: **50 °C** 04:00–10:00, **55 °C** 10:00–20:00,
+  **50 °C** 20:00–22:00, and no grid heating 22:00–04:00. It imports from the grid if it has to.
 - Enforces a **hard 65 °C maximum**. Geyser 1's thermostat is set to **90 °C**, so this software limit
   is what stops the tank overheating on sunny days.
 - **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days.
@@ -30,9 +31,9 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 | Demand | Meaning |
 |---|---|
 | `uDiv` | Diversion PI on grid power (setpoint 0 kW). Rises while exporting. |
-| `uTemp` | Tank estimate at or below **55 °C** gives **100 %**, falling to **0 % at 57 °C**. The band sits above the minimum, so the tank settles at about 56.8 °C (where standby loss balances heat in) and never holds below 55 °C. Only between 04:00 and 22:00, or always if the clock is unknown. |
-| G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads ≥ 57 °C**. The pipe can only read below the tank, so a hot reading is proof enough. |
-| G2 catch-up | 100 % (with geyser 2 switched in) after 15:00 if geyser 2 got less than `g2Min` effective minutes today and geyser 1 is ≥ 55 °C. |
+| `uTemp` | P controller with loss feed-forward around the scheduled setpoint (`temp.sched`): `u = u0(SP) + (SP − T)/bandC × 100`. Here `u0` is the static loss at SP as a % of `g1Kw`, so at the setpoint the output exactly balances the loss and the tank **settles at the setpoint**. Only within the grid-heating window; with an unknown clock it uses the highest setpoint. |
+| G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads at or above the current setpoint**. The pipe can only read below the tank, so a hot reading is proof enough. |
+| G2 catch-up | 100 % (with geyser 2 switched in) after 15:00 if geyser 2 got less than `g2Min` effective minutes today and geyser 1 is at or above the setpoint. |
 | Pasteurise | 100 % between 13:00 and 22:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
 | **Hard maximum** | At an estimate of `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, guarantees, catch-up and pasteurisation. Heating resumes below 63 °C. Geyser 2 can't heat while this is active, because it shares the regulator, so surplus is exported. |
 
@@ -48,13 +49,24 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
   for the regulator's non-linear response, its cut-off above 0 V, and saturation below 10 V. There's
   on/off hysteresis at the cut-off (on at 3 %, off below 1 %).
 
+### Controller range from the static loss
+
+| Setpoint | Static loss (`uaWK` 2.0 W/K, 20 °C ambient) | `u0` (of 1.88 kW) | 100 % at or below | 0 % at |
+|---|---|---|---|---|
+| 50 °C (04:00–10:00, 20:00–22:00) | 60 W, 1.4 kWh/day | 3.2 % | 48.06 °C | 50.06 °C |
+| 55 °C (10:00–20:00) | 70 W, 1.7 kWh/day | 3.7 % | 53.07 °C | 55.07 °C |
+
+The point where demand reaches 0 sits just above the setpoint (`SP + bandC × u0`). The tank settles
+at the setpoint because the output there exactly matches the loss. At 10:00 the jump from 50 to
+55 °C takes about 28 min at full power, usually covered by solar.
+
 ### Tank estimate (outlet-pipe sensor)
 
 The pipe only shows tank temperature while hot water flows, so the script tracks an **estimate**
 (`tEst`):
 
 - **Heat in:** `u × g1Kw` (1.88 kW, measured) over a 150 L tank.
-- **Standby loss:** `lossCPerHour`.
+- **Static loss:** `uaWK × (T − ambC)`, 2.0 W/K and 20 °C by default (70 W at 55 °C, 60 W at 50 °C).
 - **Cap:** never above `thermostatC` (90 °C, the real thermostat setting). In practice the 65 °C
   maximum stops heating long before that.
 - **Draw correction:** a pipe rise of 1 °C within 60 s means a draw. When the pipe starts cooling, the
@@ -74,7 +86,7 @@ value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being 
 
 | | |
 |---|---|
-| **ON** | Diversion leads, `u` ≥ 95 % for 60 s, and the estimate is ≥ 55 °C. Or the G2 catch-up is active. |
+| **ON** | Diversion leads, `u` ≥ 95 % for 60 s, and the estimate is at or above the setpoint. Or the G2 catch-up is active. |
 | **OFF** | `u` ≤ 30 % for 60 s, the temperature band or G1 guarantee leads (so only geyser 1 imports), the estimate is below 53 °C, or the grid reading is unknown. |
 | **Protection** | OFF is immediate. ON needs 5 min off first. |
 | **Bumpless** | The diversion integral is halved on switch-in and doubled on switch-out. |

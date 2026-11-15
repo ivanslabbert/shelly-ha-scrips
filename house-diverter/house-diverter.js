@@ -10,9 +10,10 @@
 //
 // Control: several demands, the GREATEST wins (u = max):
 //   uDiv     diversion PI on grid power (SP 0 kW) -> soaks export
-//   uTemp    proportional band on the tank estimate (100 % at or below minC,
-//            0 % at minC+bandC), only inside the grid-heating window. The band
-//            sits ABOVE the minimum so the tank settles above it (~minC+1.8)
+//   uTemp    P controller on the tank estimate around a SCHEDULED setpoint
+//            (50 °C 04:00-10:00 and 20:00-22:00, 55 °C 10:00-20:00), with a
+//            static-loss feed-forward u0 so it settles exactly AT the setpoint:
+//            u = u0(SP) + (SP - T)/bandC*100; u0 = loss(SP)/g1Kw
 //   g1Guar   100 % after 15:00 if geyser 1 got < g1MinKwh today
 //   g2Catch  100 % after 15:00 if geyser 2 got < g2Min effective minutes today
 //   past     100 % in the afternoon if the tank has not reached 60 °C for 7 days
@@ -67,9 +68,11 @@ let CONFIG = {
   // ---- Geyser 1 minimum temperature (proportional band) --------------------
   temp: {
     sensor: "temperature:100", // DS18B20 on the hot outlet pipe
-    minC: 55,  // minimum (legionella): uTemp = 100 % at or below minC ...
-    bandC: 2,  // ... falling to 0 % at minC + bandC (settles ~minC + 1.8)
-    hystC: 2,  // G2 / catch-up drop out below minC - hystC
+    // Setpoint schedule [fromMinuteOfDay, °C], ascending; applies inside the
+    // grid-heating window (win). Unknown clock -> the highest setpoint.
+    sched: [[240, 50], [600, 55], [1200, 50]], // 04:00 50, 10:00 55, 20:00 50
+    bandC: 2,  // P band: 100 % at ~SP - bandC, 0 % just above SP (SP + bandC*u0)
+    hystC: 2,  // G2 / catch-up drop out below SP - hystC
     maxC: 65,     // HARD MAXIMUM: all heating stops at or above this ...
     maxHystC: 2,  // ... and resumes below maxC - maxHystC
     overC: 3,     // estimate this far above maxC -> "overtemp" fault
@@ -96,7 +99,8 @@ let CONFIG = {
   // ---- Tank estimate (outlet-pipe sensor) ------------------------------------
   tank: {
     litres: 150,
-    lossCPerHour: 1.0, // standby loss
+    uaWK: 2.0,  // static loss coefficient W/K (150 L incl. pipe stubs; SANS 151 new ~1.75)
+    ambC: 20,   // ambient around the geyser
     thermostatC: 90,   // estimate never exceeds the real thermostat cut-out
     flowRiseC: 1.0,    // pipe rise within flowWindowS -> hot water is flowing
     flowWindowS: 60,
@@ -299,12 +303,43 @@ function inWindow(m, from, until) {
   return m >= from || m < until;
 }
 
-// Temperature demand: full power at or below minC, proportional band above it,
-// so the steady state (heat in = standby loss) is always above the minimum.
+// Static loss (kW) at tank temperature T.
+function lossKw(T) {
+  let k = CONFIG.tank;
+  return Math.max(0, k.uaWK * (T - k.ambC)) / 1000;
+}
+
+// Loss as a cooling rate (°C per hour) at tank temperature T.
+function lossCph(T) {
+  return lossKw(T) * 3600 / (CONFIG.tank.litres * 4.186);
+}
+
+// Scheduled setpoint at minute-of-day m (unknown clock -> the highest one).
+function setpoint() {
+  let sc = CONFIG.temp.sched;
+  let sp = sc[sc.length - 1][1];
+  if (!state.timeFresh) {
+    for (let i = 0; i < sc.length; i++) { if (sc[i][1] > sp) sp = sc[i][1]; }
+    return sp;
+  }
+  for (let i = 0; i < sc.length; i++) {
+    if (state.minOfDay >= sc[i][0]) sp = sc[i][1];
+  }
+  return sp;
+}
+
+// Feed-forward: the output (%) that exactly balances static loss at SP.
+function u0(sp) {
+  return lossKw(sp) / CONFIG.g1Kw * 100;
+}
+
+// Temperature demand: P controller with loss feed-forward, so the steady state
+// (heat in = static loss) is exactly the setpoint.
 function tempDemand(tEst, active) {
   if (!active || tEst === null) return 0;
   let t = CONFIG.temp;
-  return clamp((t.minC + t.bandC - tEst) / t.bandC * 100, 0, 100);
+  let sp = setpoint();
+  return clamp(u0(sp) + (sp - tEst) / t.bandC * 100, 0, 100);
 }
 
 // One diversion PI step with clamping anti-windup: the integral may grow until
@@ -339,7 +374,7 @@ function estimateDivKw() {
 // Boot estimate when nothing better is known: just under the uTemp=100 % point,
 // so geyser 1 gets a short top-up instead of being assumed hot.
 function bootEst() {
-  return CONFIG.temp.minC - CONFIG.temp.hystC - 0.5;
+  return setpoint() - CONFIG.temp.hystC - 0.5;
 }
 
 // ---- Readers ----------------------------------------------------------------
@@ -385,7 +420,7 @@ function updateTank(dt) {
   let est = state.tEst;
   if (est === null) est = bootEst();
   est += (state.u / 100) * CONFIG.g1Kw * dt / (k.litres * 4.186);
-  est -= k.lossCPerHour * dt / 3600;
+  est -= lossCph(est) * dt / 3600;
 
   let p = state.tPipe;
   if (p !== null) {
@@ -447,13 +482,13 @@ function updateGuarantees() {
     state.minOfDay >= g.atMin && inWindow(state.minOfDay, CONFIG.win.fromMin, CONFIG.win.untilMin);
   // A measured pipe temperature at or above the comfort band is real proof the
   // tank is hot (the pipe can only read below the tank): no energy top-up.
-  let pipeHot = state.tPipe !== null && state.tPipe >= t.minC + t.bandC;
+  let pipeHot = state.tPipe !== null && state.tPipe >= setpoint();
   state.g1Guar = late && state.g1Kwh < g.g1MinKwh && !pipeHot;
   if (!late || state.g1Guar || !CONFIG.g2.enabled || state.g2Min >= g.g2Min) {
     state.g2Catch = false;
   } else if (state.g2Catch) {
-    if (state.tEst < t.minC - t.hystC) state.g2Catch = false; // geyser 1 first
-  } else if (state.tEst >= t.minC) {
+    if (state.tEst < setpoint() - t.hystC) state.g2Catch = false; // geyser 1 first
+  } else if (state.tEst >= setpoint()) {
     state.g2Catch = true;
   }
 }
@@ -536,10 +571,10 @@ function decideG2() {
   if (state.g2Catch) return true;
   if (state.g1Guar) return false;
   if (!state.gridFresh) return false;
-  if (state.tEst < t.minC - t.hystC) return false;
+  if (state.tEst < setpoint() - t.hystC) return false;
   if (state.src !== "divert") return false; // temp band leading -> geyser 1 only
   if (state.g2On) return state.lowMs < CONFIG.g2.offMs;
-  return state.highMs >= CONFIG.g2.onMs && state.tEst >= t.minC;
+  return state.highMs >= CONFIG.g2.onMs && state.tEst >= setpoint();
 }
 
 // Confirmed contactor state change. Rescale the diversion integral so connected
@@ -855,7 +890,7 @@ function onKvsLoad(res, ec, em) {
       let hrs = (state.timeFresh && typeof v.ts === "number" && v.ts > 0) ?
         (state.unixtime - v.ts) / 3600 : -1;
       if (hrs >= 0 && hrs < 720) {
-        state.tEst = Math.max(v.t - CONFIG.tank.lossCPerHour * hrs, 15);
+        state.tEst = Math.max(v.t - lossCph(v.t) * hrs, CONFIG.tank.ambC);
       } else {
         state.tEst = Math.min(v.t, bootEst()); // elapsed time unknown: be conservative
         if (!state.timeFresh && typeof v.ts === "number" && v.ts > 0) {
@@ -892,7 +927,7 @@ function agePending() {
   if (!state.timeFresh) return;
   let hrs = (state.unixtime - state.kvsPendTs) / 3600;
   if (hrs >= 0 && hrs < 720) {
-    let aged = state.kvsPendT - CONFIG.tank.lossCPerHour * hrs;
+    let aged = state.kvsPendT - lossCph(state.kvsPendT) * hrs;
     if (aged > state.tEst) state.tEst = aged;
   }
   state.kvsPendT = null;
