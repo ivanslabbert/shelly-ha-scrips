@@ -11,8 +11,8 @@ regulator.
 - Enforces a **hard 65 °C maximum**. Geyser 1's thermostat is set to **90 °C**, so this software limit
   is what stops the tank overheating on sunny days.
 - **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days.
-- Gives geyser 2's own controller ([g2-controller](../g2-controller/)) what it needs to connect geyser 2
-  on solar surplus, and counts geyser 2's kW when it's connected.
+- Gives the staging controller on .24 ([g2-controller](../g2-controller/)) what it needs to switch the
+  geyser 1 and geyser 2 contactors, and counts whichever elements are connected.
 - Reports faults to the Shelly app through virtual components.
 
 ## Hardware
@@ -22,7 +22,8 @@ regulator.
 | Controller | Dimmer 0/1-10V PM Gen3 (.23). `light:0` 0-10 V → regulator. The dimmer's relay is **not** in the power path (the load is too big). |
 | Sensor | DS18B20 on the add-on, `temperature:100`, on geyser 1's **hot outlet pipe** |
 | Diversion | The PI runs on the EM Gen3 (.21, [em-diverter](../em-diverter/)). Every 2 s it calls `GET /script/1/div?kw=<kW>`, and gets back `{applied, max}` for its anti-windup. |
-| Geyser 2 | Contactor on a 1 Mini Gen3 (.24), `Switch.Set` over HTTP |
+| Geyser 1 | Contactor on a 1 Mini Gen3 (.25, no script), read over HTTP (switched by .24) |
+| Geyser 2 | Contactor on a 1 Mini Gen3 (.24, the staging controller), read from its status endpoint |
 | Flat watch | The flat controller's script on .22, polled every 60 s |
 
 ## How it decides
@@ -51,10 +52,14 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 
 ### Controller range from the static loss
 
-| Setpoint | Static loss (`uaWK` 2.0 W/K, 20 °C ambient) | `u0` (of 1.88 kW) | 100 % at or below | 0 % at |
+| Setpoint | Static loss (20 °C ambient) | `u0` (of 1.88 kW) | 100 % at or below | 0 % at |
 |---|---|---|---|---|
-| 50 °C (04:00–10:00, 20:00–22:00) | 60 W, 1.4 kWh/day | 3.2 % | 48.06 °C | 50.06 °C |
-| 55 °C (10:00–20:00) | 70 W, 1.7 kWh/day | 3.7 % | 53.07 °C | 55.07 °C |
+| 50 °C, UA 2.0 W/K (healthy tank) | 60 W, 1.4 kWh/day | 3.2 % | 48.06 °C | 50.06 °C |
+| 55 °C, UA 2.0 W/K | 70 W, 1.7 kWh/day | 3.7 % | 53.07 °C | 55.07 °C |
+| 50 °C, UA 6.0 W/K (leaky, start value 2026-11-15) | 180 W, 4.3 kWh/day | 9.6 % | 48.2 °C | 50.2 °C |
+| 55 °C, UA 6.0 W/K | 210 W, 5.0 kWh/day | 11.2 % | 53.2 °C | 55.2 °C |
+
+UA is learnt (below), so the feed-forward follows the real loss.
 
 The point where demand reaches 0 sits just above the setpoint (`SP + bandC × u0`). The tank settles
 at the setpoint because the output there exactly matches the loss. At 10:00 the jump from 50 to
@@ -65,8 +70,14 @@ at the setpoint because the output there exactly matches the loss. At 10:00 the 
 The pipe only shows tank temperature while hot water flows, so the script tracks an **estimate**
 (`tEst`):
 
-- **Heat in:** `u × g1Kw` (1.88 kW, measured) over a 150 L tank.
-- **Static loss:** `uaWK × (T − ambC)`, 2.0 W/K and 20 °C by default (70 W at 55 °C, 60 W at 50 °C).
+- **Heat in:** `u × g1Kw` (1.88 kW, measured; 1.87 kW again via the .25 contactor on 2026-11-15) over a
+  150 L tank, counted **only while geyser 1's contactor is closed**.
+- **Static loss:** `UA × (T − ambC)`, 20 °C ambient. Geyser 1 has had an internal leak since
+  2026-11-15 (wet insulation), so `uaWK` starts at 6.0 W/K instead of a healthy tank's ~2.
+- **Learning UA:** at each long-draw correction at least 2 h after the previous one, the drift
+  (model before the draw − pipe peak) is divided by the loss integral since then. 30 % of that
+  correction is applied, clamped to 1.5–20 W/K, persisted (KVS `a`) and logged. Draw dilution and
+  heat-in errors also land in UA, which errs towards more heating.
 - **Cap:** never above `thermostatC` (90 °C, the real thermostat setting). In practice the 65 °C
   maximum stops heating long before that.
 - **Draw correction:** a pipe rise of 1 °C within 60 s means a draw. When the pipe starts cooling, the
@@ -82,20 +93,31 @@ short full-power burst. With no clock or no stored
 value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being assumed hot. Tune
 `tank.*` from the logs. The 15:00 G1 guarantee is the backstop if the estimate drifts high.
 
-### Geyser 2
+### Contactors (staging on .24)
 
-Geyser 2's contactor is decided by its own Shelly (.24, [g2-controller](../g2-controller/)), using this
-script's status endpoint. The dimmer only **polls that relay** (`g2.url`, every 4 s) to know the
-connected kW. If it gets no reading for 15 s, it assumes geyser 2 is off, and after 60 s it raises
-the `g2` fault. Set `g2.enabled: true` once geyser 2 is wired. The daily geyser 2 catch-up is gone; it
-will be replaced by a weekly pasteurisation once the geyser 1 contactor exists.
+The staging controller on .24 ([g2-controller](../g2-controller/)) switches both contactors from this
+script's status endpoint (`g1`, `g2`, `need`, `src`, `u`, `uDiv`, `tEst`, `sp`, `em`). The dimmer
+polls one contactor per tick, so each is read every 4 s:
+
+- `g1.url`: .25 `Switch.GetStatus`. Unknown for 15 s → **assumed connected** (that contactor's
+  power-on default); `g1` fault after 3 failures.
+- `g2.url`: .24 `/script/1/status` `{output, force}`. Unknown for 15 s → assumed off; `g2` fault.
+
+With geyser 1 disconnected:
+- Only diversion drives the output, so the regulator feeds geyser 2 alone.
+- Temperature, top-up and pasteurise demands don't drive it; they set `need`, and .24 reconnects
+  geyser 1.
+- The 65 °C limit doesn't block geyser 2.
+- With `force` (geyser 2's weekly grid pasteurisation), the output is 100 % (mode `g2past`).
+
+With nothing connected, diversion is 0 and the EM is told `max: 0`.
 
 ## Faults and the Shelly app
 
 | Component | Shows |
 |---|---|
 | `boolean:200` House diverter fault | OK / FAULT |
-| `text:200` House diverter faults | `OK`, or codes: `em` (no diversion command from the EM for 60 s), `sensor` (DS18B20 missing), `clock` (no NTP), `g2` (geyser 2's relay not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
+| `text:200` House diverter faults | `OK`, or codes: `em` (no diversion command from the EM for 60 s), `sensor` (DS18B20 missing), `clock` (no NTP), `g1` / `g2` (contactor status not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
 | `enum:200` House heating mode | idle / divert / temp / g1guar / past / hot |
 | `number:200` Geyser 1 est. temp | °C |
 | `number:201` Regulator demand | % |
@@ -104,7 +126,7 @@ will be replaced by a weekly pasteurisation once the geyser 1 contactor exists.
 - A fault must persist 60 s before it's raised.
 - **Push alerts:** in Shelly Smart Control, create a scene with the condition *House diverter fault is
   true* and the action *Send notification*.
-- Turn on the app's device-offline notifications for .21–.24. A powered-off dimmer can't report its own
+- Turn on the app's device-offline notifications for .21–.25. A powered-off dimmer can't report its own
   fault, but the flat controller will show `house`.
 
 Status JSON (read by the flat controller): `http://192.168.1.23/script/1/status`

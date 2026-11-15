@@ -20,7 +20,7 @@ const SRC_PATH = path.join(__dirname, "house-diverter.js");
 const EXPORTS = [
   "CONFIG", "state", "clamp", "curveLookup", "inWindow", "tempDemand", "lossKw", "lossCph", "setpoint", "u0", "connectedKw", "estimateDivKw", "bootEst", "readClock",
   "readPipe", "updateTank", "accumulate", "reconcileDay", "updateGuarantees",
-  "updateMax", "updatePast", "control", "pollG2", "pollFlat",
+  "updateMax", "updatePast", "control", "pollRelays", "staleRelays", "adaptUa", "ua", "pollFlat",
   "onOther", "writeOutput", "checkLight", "onLightSet", "appliedKw", "onDiv", "updateFaults",
   "kvsValue", "wantSave", "saveState", "publish", "serviceMisc", "loadState",
   "onKvsLoad", "agePending", "statusObj", "onStatus", "step", "tick", "start",
@@ -123,6 +123,9 @@ function load(opts) {
   const ret = "\nreturn {" + EXPORTS.map((n) => n + ": " + n).join(", ") + "};";
   const factory = new Function("Shelly", "Timer", "print", "HTTPServer", src + ret);
   const api = factory(Shelly, Timer, print, HTTPServer);
+
+  // Geyser 1 contactor answers "on" unless a test says otherwise.
+  http[api.CONFIG.g1.url] = { ec: 0, em: "", result: { code: 200, body: JSON.stringify({ id: 0, output: true }) } };
 
   const h = Object.assign({}, api);
   Object.assign(h, {

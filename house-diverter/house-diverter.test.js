@@ -12,7 +12,8 @@ function fresh(time, opts) {
   h.setPipe(40);
   h.setGrid(0);
   h.setHttp(h.CONFIG.flat.url, 200, JSON.stringify({ id: 1, running: true }));
-  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ was_on: false }));
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: false, force: false }));
+  h.CONFIG.tank.uaWK = 2; // the numbers below use a nominal 2 W/K
   return h;
 }
 
@@ -279,7 +280,7 @@ test("boot before NTP: stored estimate is re-aged once the clock syncs", functio
   h.run(3); // still no clock
   h.setSys("19:30", T0, 0);
   h.run(1);
-  assert.ok(h.state.tEst > 57.2 && h.state.tEst < 57.5, "re-aged: " + h.state.tEst);
+  near(h.state.tEst, 57.4 - h.lossCph(57.4) / 6, 0.02, "re-aged");
   assert.equal(h.state.kvsPendT, null);
 });
 
@@ -804,6 +805,7 @@ test("geyser 2 relay poll: follows the relay, stale -> off, fault when unreachab
 
 test("geyser 2 disabled: no relay polls, connected kW is geyser 1 only", function () {
   const h = fresh("11:00");
+  h.CONFIG.g2.enabled = false;
   hot(h);
   h.run(10);
   assert.equal(h.callsOf("HTTP.GET").filter((c) => c.params.url.indexOf(h.CONFIG.g2.url) === 0).length, 0);
@@ -820,4 +822,136 @@ test("status endpoint carries what geyser 2's controller needs", function () {
   assert.equal(b.em, true);
   assert.equal(b.src, "divert");
   assert.equal(typeof b.tEst, "number");
+});
+
+// ===========================================================================
+//  Geyser 1 contactor (.25) and staging hooks
+// ===========================================================================
+
+function g2Status(h, output, force) {
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: output, force: force }));
+}
+function g1Status(h, output) {
+  h.setHttp(h.CONFIG.g1.url, 200, JSON.stringify({ id: 0, output: output }));
+}
+
+test("both contactors are polled, one per tick", function () {
+  const h = fresh("12:00");
+  h.run(4);
+  const urls = h.callsOf("HTTP.GET").map((c) => c.params.url);
+  assert.equal(urls.filter((u) => u === h.CONFIG.g1.url).length, 2);
+  assert.equal(urls.filter((u) => u === h.CONFIG.g2.url).length, 2);
+});
+
+test("geyser 1 disconnected: no heat in the estimate, temp modes and max don't drive", function () {
+  const h = fresh("12:00");
+  h.state.tEst = 45; // well below SP: temp would lead
+  h.setPipe(30);
+  g1Status(h, false);
+  g2Status(h, true, false);
+  h.setDiv(0);
+  h.run(3);
+  assert.equal(h.state.g1On, false);
+  assert.equal(h.connectedKw(), 1.88);
+  assert.equal(h.state.u, 0, "temperature demand cannot go to geyser 2");
+  assert.equal(h.statusObj().need, true, "the brain is told geyser 1 wants heat");
+  const t = h.state.tEst;
+  h.state.u = 100;
+  h.updateTank(2);
+  assert.ok(h.state.tEst <= t, "no heat counted for a disconnected geyser 1");
+
+  h.state.tEst = 66; // above the max, geyser 2 alone may still take solar
+  h.setDiv(1.0);
+  h.run(2);
+  assert.equal(h.state.src, "divert");
+  near(h.state.u, 1.0 / 1.88 * 100, 0.1);
+});
+
+test("forced geyser 2 pasteurisation: 100 % only while geyser 1 is off", function () {
+  const h = fresh("14:00");
+  hot(h);
+  h.setDiv(0);
+  g1Status(h, false);
+  g2Status(h, true, true);
+  h.run(3);
+  assert.equal(h.state.src, "g2past");
+  assert.equal(h.state.u, 100);
+  g1Status(h, true);
+  h.run(3);
+  assert.notEqual(h.state.src, "g2past", "geyser 1 back: no forcing");
+});
+
+test("nothing connected: diversion 0, no NaN", function () {
+  const h = fresh("12:00");
+  hot(h);
+  g1Status(h, false);
+  g2Status(h, false, false);
+  h.setDiv(1.5);
+  h.run(3);
+  assert.equal(h.connectedKw(), 0);
+  assert.equal(h.state.uDiv, 0);
+  assert.equal(h.state.u, 0);
+  assert.equal(h.sendDiv(1.5).max, 0);
+});
+
+test("geyser 1 relay unreadable: assumed connected, g1 fault raised", function () {
+  const h = fresh("12:00");
+  hot(h);
+  g1Status(h, false);
+  h.run(3);
+  assert.equal(h.state.g1On, false);
+  h.setHttpErr(h.CONFIG.g1.url);
+  h.run(10); // 20 s > staleMs
+  assert.equal(h.state.g1On, true);
+  h.run(35);
+  assert.ok(h.state.faultText.indexOf("g1") !== -1, h.state.faultText);
+});
+
+// Simulate a long draw whose pipe peak is `peak`, then return the instance.
+function longDraw(h, peak) {
+  h.state.tPipe = 25;
+  h.state.pipeRef = 25;
+  h.state.pipeRefMs = h.state.nowMs;
+  const seq = [30, 40, peak - 2, peak];
+  for (let i = 0; i < 25; i++) seq.push(peak);
+  seq.push(peak - 0.5);
+  for (const p of seq) {
+    h.state.nowMs += 2000;
+    h.state.tPipe = p;
+    h.updateTank(2);
+  }
+}
+
+test("UA is learnt from long-draw corrections and persisted", function () {
+  const h = fresh("12:00");
+  h.state.u = 0;
+  h.state.tEst = 60;
+  longDraw(h, 60); // first correction: reference only
+  assert.equal(h.state.ua, null);
+  // 4 h of standby on the model (UA 2), real tank lost 3 °C more
+  h.state.tPipe = 25; // pipe cooled between draws
+  for (let i = 0; i < 7200; i++) { h.state.nowMs += 2000; h.updateTank(2); }
+  const model = h.state.tEst;
+  longDraw(h, model - 3);
+  assert.ok(h.state.ua > 2.5 && h.state.ua < 6, "UA up: " + h.state.ua);
+  assert.equal(JSON.parse(h.kvsValue()).a, Math.round(h.state.ua * 10) / 10);
+  const h2 = load({ kvs: { hdiv: h.kvsValue() } });
+  assert.equal(h2.state.ua, JSON.parse(h.kvsValue()).a);
+});
+
+test("UA learning ignores corrections less than 2 h apart and is clamped", function () {
+  const h = fresh("12:00");
+  h.state.u = 0;
+  h.state.tEst = 60;
+  longDraw(h, 60);
+  longDraw(h, 50); // 10 °C off but only a minute later
+  assert.equal(h.state.ua, null);
+  h.state.nowMs += 3 * 3600000;
+  h.state.lossInt = 1e5;
+  h.adaptUa(60, 20); // absurd drift
+  assert.equal(h.state.ua, h.CONFIG.tank.adapt.maxUa);
+  h.state.nowMs += 3 * 3600000;
+  h.state.lossInt = 1e5;
+  h.adaptUa(20, 60);
+  assert.equal(h.state.ua, h.CONFIG.tank.adapt.minUa);
 });

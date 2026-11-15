@@ -21,7 +21,7 @@ One folder per script, named for the script. Each folder is self-contained:
 | [geyser-controller](geyser-controller/) | Solar-surplus geyser on/off control (Shelly 1 Mini Gen 3 + remote EM Gen3). |
 | [em-diverter](em-diverter/) | Solar-diversion PI on the EM Gen3: holds grid at 0 kW by sending wanted kW to the house diverter. |
 | [house-diverter](house-diverter/) | Geyser temperature control, selector and regulator output on a 0-10V dimmer driving a phase-angle regulator. |
-| [g2-controller](g2-controller/) | Decides when house geyser 2 joins the regulator (on geyser 2's own Shelly). |
+| [g2-controller](g2-controller/) | House geyser staging: switches the geyser 1 and geyser 2 contactors (solar store, both, weekly geyser 2 pasteurisation). |
 
 ## The installation
 
@@ -30,7 +30,8 @@ One folder per script, named for the script. Each folder is self-contained:
 | .21 | EM Gen3 | em-diverter | Grid CT `em1:0`; **solar-diversion PI**, sends wanted kW to the dimmer every 2 s |
 | .22 | 1 Mini Gen3 | geyser-controller | Flat geyser 3 kW on/off, blind; solar only (**takes surplus first**), one afternoon top-up if short, never at night |
 | .23 | Dimmer 0/1-10V PM Gen3 | house-diverter | Temperature P controller, `max()` selector, 65 °C limit, curve → 0-10 V → regulator for house geysers 1+2; DS18B20 on geyser 1 outlet |
-| .24 | 1 Mini Gen3 | g2-controller | Geyser 2 contactor; decides itself from the dimmer's status (disabled until wired) |
+| .24 | 1 Mini Gen3 | g2-controller | Geyser 2 contactor, and the staging brain for both contactors (geyser 2 held off until confirmed filled) |
+| .25 | 1 Gen3 | — | Geyser 1 contactor (NO contacts, so `initial_state: on`, input detached); switched by .24, every OFF with `toggle_after: 300` |
 
 Surplus priority works like this: the house diverter publishes how much it's diverting (`/script/1/status`).
 The flat controller counts that as available surplus, switches on first, and the house PID backs off.

@@ -85,7 +85,11 @@ let CONFIG = {
   // ---- Tank estimate (outlet-pipe sensor) ------------------------------------
   tank: {
     litres: 150,
-    uaWK: 2.0,  // static loss coefficient W/K (150 L incl. pipe stubs; SANS 151 new ~1.75)
+    // Static loss coefficient W/K: start value, then learnt from draw corrections
+    // (persisted). 2026-11-15: geyser 1 has an internal leak (wet insulation),
+    // so it starts high. SANS 151 new 150 L ~1.75.
+    uaWK: 6.0,
+    adapt: { gain: 0.3, minH: 2, minUa: 1.5, maxUa: 20 },
     ambC: 20,   // ambient around the geyser
     thermostatC: 90,   // estimate never exceeds the real thermostat cut-out
     flowRiseC: 1.0,    // pipe rise within flowWindowS -> hot water is flowing
@@ -94,11 +98,20 @@ let CONFIG = {
     coolC: 0.3,        // pipe this far below its peak -> draw ended
   },
 
-  // ---- Geyser 2 relay (its own Shelly runs g2-controller; we only read it) ----
+  // ---- Contactors: polled alternately, one per tick --------------------------
+  // Geyser 1 contactor (.25, no script; .24 commands it). Normally-open contacts,
+  // so its power-on default is ON and every OFF carries toggle_after: unknown ->
+  // assume connected.
+  g1: {
+    enabled: true,
+    url: "http://192.168.1.25/rpc/Switch.GetStatus?id=0",
+    staleMs: 15000,
+  },
+  // Geyser 2 (.24 runs g2-controller, the staging brain): its status endpoint
+  // gives the relay (output) and force (weekly grid pasteurisation of geyser 2).
   g2: {
-    enabled: false, // true once geyser 2 is wired: poll its relay for connected kW
-    url: "http://192.168.1.24/rpc/Switch.GetStatus?id=0",
-    everyMs: 4000,
+    enabled: true,
+    url: "http://192.168.1.24/script/1/status",
     timeoutS: 3,
     staleMs: 15000, // no good reading for this long -> assume geyser 2 off
   },
@@ -133,7 +146,7 @@ let CONFIG = {
     enabled: true,
     fault: 200,  // boolean:200
     text: 200,   // text:200
-    mode: 200,   // enum:200 (idle, divert, temp, g1guar, g2catch, past, hot)
+    mode: 200,   // enum:200 (idle, divert, temp, g1guar, g2past, past, hot)
     tEst: 200,   // number:200
     u: 201,      // number:201
   },
@@ -177,6 +190,10 @@ let state = {
   inDraw: false,
   drawPeak: 0.0,
   drawStartMs: 0,
+  drawEst0: 0,       // model estimate when the draw started
+  ua: null,          // learnt loss coefficient (null = CONFIG.tank.uaWK)
+  lossInt: 0,        // integral of (est - ambient) dt [K s] since the last correction
+  corrMs: -1,        // nowMs of the last draw correction (-1 = none since boot)
 
   // daily accumulators (persisted)
   accDay: -1,
@@ -186,11 +203,16 @@ let state = {
   pastTs: 0,         // unixtime the estimate last reached past.targetC (persisted)
   pastActive: false,
 
-  // geyser 2 relay (read from its Shelly)
+  // contactors (read from their Shellys)
+  g1On: true,        // unknown -> connected (power-on default of the NO contactor)
+  g1Ms: -100000000,
+  g1Fails: 0,
   g2On: false,
+  g2Force: false,
   g2Ms: -100000000,  // last good reading
-  g2PollMs: -100000000,
   g2Fails: 0,
+  relayNext: "g1",
+  need: false,       // geyser 1 wants heat (reported to the staging brain)
 
   // other-HTTP channel (G2 relay poll + flat watch)
   ohInFlight: false,
@@ -224,7 +246,7 @@ let state = {
   vcWarned: false,
 
   // faults: raw-since timestamps (-1 = not present) and the active list
-  since: { em: -1, sensor: -1, clock: -1, g2: -1, flat: -1, light: -1, kvs: -1, overtemp: -1 },
+  since: { em: -1, sensor: -1, clock: -1, g1: -1, g2: -1, flat: -1, light: -1, kvs: -1, overtemp: -1 },
   faultText: "OK",
 };
 
@@ -275,9 +297,12 @@ function inWindow(m, from, until) {
 }
 
 // Static loss (kW) at tank temperature T.
+function ua() {
+  return state.ua === null ? CONFIG.tank.uaWK : state.ua;
+}
+
 function lossKw(T) {
-  let k = CONFIG.tank;
-  return Math.max(0, k.uaWK * (T - k.ambC)) / 1000;
+  return Math.max(0, ua() * (T - CONFIG.tank.ambC)) / 1000;
 }
 
 // Loss as a cooling rate (°C per hour) at tank temperature T.
@@ -314,7 +339,22 @@ function tempDemand(tEst, active) {
 }
 
 function connectedKw() {
-  return CONFIG.g1Kw + (state.g2On ? CONFIG.g2Kw : 0);
+  return (state.g1On ? CONFIG.g1Kw : 0) + (state.g2On ? CONFIG.g2Kw : 0);
+}
+
+// Learn the loss coefficient from a long-draw correction: the model drift since
+// the last correction, divided by the loss integral over that time. Drift from
+// heat-in errors or draws lands here too, so it moves slowly and is clamped.
+function adaptUa(est0, peak) {
+  let a = CONFIG.tank.adapt;
+  if (state.corrMs >= 0 && state.lossInt > 0 && state.nowMs - state.corrMs >= a.minH * 3600000) {
+    let d = (est0 - peak) * CONFIG.tank.litres * 4186 / state.lossInt;
+    state.ua = clamp(ua() + a.gain * d, a.minUa, a.maxUa);
+    state.kvsForce = true;
+    log("draw: model " + round1(est0) + " pipe " + round1(peak) + " -> UA " + round1(state.ua));
+  }
+  state.lossInt = 0;
+  state.corrMs = state.nowMs;
 }
 
 // Power the DIVERSION controller is putting in (what the flat geyser may claim).
@@ -373,8 +413,9 @@ function updateTank(dt) {
   let k = CONFIG.tank;
   let est = state.tEst;
   if (est === null) est = bootEst();
-  est += (state.u / 100) * CONFIG.g1Kw * dt / (k.litres * 4.186);
+  if (state.g1On) est += (state.u / 100) * CONFIG.g1Kw * dt / (k.litres * 4.186);
   est -= lossCph(est) * dt / 3600;
+  state.lossInt += Math.max(0, est - k.ambC) * dt;
 
   let p = state.tPipe;
   if (p !== null) {
@@ -387,6 +428,7 @@ function updateTank(dt) {
       state.inDraw = true;
       state.drawPeak = p;
       state.drawStartMs = state.nowMs;
+      state.drawEst0 = est;
     }
     if (state.inDraw) {
       if (p > state.drawPeak) {
@@ -394,9 +436,9 @@ function updateTank(dt) {
       } else if (p <= state.drawPeak - k.coolC) {
         // Draw over: the peak is the tank-top temperature. Long draws correct
         // both ways; short ones (pipe may not have fully heated) only upwards.
-        if (state.nowMs - state.drawStartMs >= k.drawMinS * 1000 || state.drawPeak > est) {
-          est = state.drawPeak;
-        }
+        let long = state.nowMs - state.drawStartMs >= k.drawMinS * 1000;
+        if (long) adaptUa(state.drawEst0, state.drawPeak);
+        if (long || state.drawPeak > est) est = state.drawPeak;
         state.inDraw = false;
         state.pipeRef = p;
         state.pipeRefMs = state.nowMs;
@@ -414,7 +456,7 @@ function updateTank(dt) {
 // ---- Daily accumulators & guarantees -------------------------------------------
 
 function accumulate(dt) {
-  state.g1Kwh += (state.u / 100) * CONFIG.g1Kw * dt / 3600;
+  if (state.g1On) state.g1Kwh += (state.u / 100) * CONFIG.g1Kw * dt / 3600;
 }
 
 function reconcileDay() {
@@ -474,45 +516,64 @@ function control(dt) {
   if (state.kvsPendT !== null && state.nowMs < 60000) tempActive = false;
   state.uTemp = tempDemand(state.tEst, tempActive);
 
-  state.uDiv = state.divFresh ? clamp(state.divKw / connectedKw() * 100, 0, 100) : 0;
+  let ck = connectedKw();
+  state.uDiv = (state.divFresh && ck > 0) ? clamp(state.divKw / ck * 100, 0, 100) : 0;
+  state.need = state.g1Guar || state.pastActive || state.uTemp > 0;
 
   let u = state.uDiv;
   let src = u > 0 ? "divert" : "idle";
-  if (state.uTemp > u) { u = state.uTemp; src = "temp"; }
-  if (state.g1Guar) { u = 100; src = "g1guar"; }
-  else if (state.pastActive) { u = 100; src = "past"; }
-  if (state.hot) {
-    u = 0;            // hard maximum overrides everything
-    src = "hot";
+  if (state.g1On) {
+    if (state.uTemp > u) { u = state.uTemp; src = "temp"; }
+    if (state.g1Guar) { u = 100; src = "g1guar"; }
+    else if (state.pastActive) { u = 100; src = "past"; }
+    if (state.hot) {
+      u = 0;            // hard maximum overrides everything (geyser 1 connected)
+      src = "hot";
+    }
+  } else if (state.g2On && state.g2Force) {
+    u = 100;            // geyser 2 alone: weekly grid pasteurisation
+    src = "g2past";
   }
   state.u = u;
   state.src = src;
 }
 
-// ---- Other-HTTP channel: geyser 2 relay poll (priority) and the flat watch ------
+// ---- Other-HTTP channel: the flat watch (when due), else one contactor per tick --
 
 function ohFree() {
   if (state.ohInFlight && state.nowMs - state.ohReqMs > 10000) state.ohInFlight = false;
   return !state.ohInFlight;
 }
 
-// Read geyser 2's relay so uDiv is computed against the connected kW.
-function pollG2() {
-  let c = CONFIG.g2;
-  if (!c.enabled) {
-    state.g2On = false;
-    return;
+// Readings too old -> fall back: geyser 1 connected, geyser 2 off (the EM's PI
+// corrects the gain either way).
+function staleRelays() {
+  if (!CONFIG.g1.enabled) state.g1On = true;
+  else if (!state.g1On && state.nowMs - state.g1Ms > CONFIG.g1.staleMs) {
+    state.g1On = true;
+    log("g1 relay state stale -> assume on");
   }
-  if (state.g2On && state.nowMs - state.g2Ms > c.staleMs) {
-    state.g2On = false; // unknown -> assume off (the EM's PI corrects either way)
+  if (!CONFIG.g2.enabled) { state.g2On = false; state.g2Force = false; }
+  else if ((state.g2On || state.g2Force) && state.nowMs - state.g2Ms > CONFIG.g2.staleMs) {
+    state.g2On = false;
+    state.g2Force = false;
     log("g2 relay state stale -> assume off");
   }
-  if (state.nowMs - state.g2PollMs < c.everyMs || !ohFree()) return;
-  state.g2PollMs = state.nowMs;
+}
+
+function pollRelays() {
+  staleRelays();
+  if (!ohFree()) return;
+  let kind = state.relayNext;
+  state.relayNext = kind === "g1" ? "g2" : "g1";
+  if (!CONFIG[kind].enabled) {
+    kind = state.relayNext;
+    if (!CONFIG[kind].enabled) return;
+  }
   state.ohInFlight = true;
   state.ohReqMs = state.nowMs;
-  state.ohKind = "g2";
-  Shelly.call("HTTP.GET", { url: c.url, timeout: c.timeoutS }, onOther);
+  state.ohKind = kind;
+  Shelly.call("HTTP.GET", { url: CONFIG[kind].url, timeout: CONFIG.g2.timeoutS }, onOther);
 }
 
 function pollFlat() {
@@ -543,11 +604,22 @@ function onOther(res, ec, em) {
     if (ok) {
       try { st = JSON.parse(res.body); } catch (e) { st = null; }
     }
-    if (st && typeof st.output === "boolean") {
+    let good = st && typeof st.output === "boolean";
+    if (state.ohKind === "g1") {
+      if (good) {
+        state.g1Fails = 0;
+        state.g1Ms = state.nowMs;
+        if (st.output !== state.g1On) log("g1 -> " + (st.output ? "ON" : "OFF"));
+        state.g1On = st.output;
+      } else state.g1Fails++;
+      return;
+    }
+    if (good) {
       state.g2Fails = 0;
       state.g2Ms = state.nowMs;
       if (st.output !== state.g2On) log("g2 -> " + (st.output ? "ON" : "OFF"));
       state.g2On = st.output;
+      state.g2Force = st.force === true;
     } else {
       state.g2Fails++;
     }
@@ -664,6 +736,7 @@ function updateFaults() {
   if (raw("em", !state.divFresh)) list = list + ",em";
   if (raw("sensor", state.tPipe === null)) list = list + ",sensor";
   if (raw("clock", !state.timeFresh)) list = list + ",clock";
+  if (raw("g1", CONFIG.g1.enabled && state.g1Fails >= 3)) list = list + ",g1";
   if (raw("g2", CONFIG.g2.enabled && state.g2Fails >= 3)) list = list + ",g2";
   if (raw("flat", state.flatFails >= 2)) list = list + ",flat";
   if (raw("light", state.lightErr || state.lightBad)) list = list + ",light";
@@ -700,6 +773,7 @@ function kvsValue() {
     ts: state.unixtime,
     e: Math.round(state.g1Kwh * 100) / 100,
     p: state.pastTs,
+    a: state.ua === null ? null : round1(state.ua),
   });
 }
 
@@ -787,6 +861,7 @@ function onKvsLoad(res, ec, em) {
         }
       }
     }
+    if (v && typeof v.a === "number" && v.a > 0) state.ua = v.a;
     if (v && typeof v.p === "number" && v.p > 0) state.pastTs = v.p;
     if (v && typeof v.d === "number") {
       state.accDay = v.d;
@@ -828,7 +903,9 @@ function statusObj() {
     uDiv: round1(state.uDiv),
     uTemp: round1(state.uTemp),
     src: state.src,
+    g1: state.g1On,
     g2: state.g2On,
+    need: state.need,
     sp: setpoint(),
     em: state.divFresh,
     tEst: round1(state.tEst),
@@ -874,14 +951,14 @@ function step() {
   writeOutput();
   updateFaults();
 
-  pollG2();
   pollFlat();
+  pollRelays();
   serviceMisc();
 
   if (CONFIG.debug && state.ticks % CONFIG.logEveryTicks === 0) {
     log("dkw=" + state.divKw + " u=" + Math.round(state.u) + " " + state.src +
       " div=" + Math.round(state.uDiv) + " tmp=" + Math.round(state.uTemp) +
-      " tE=" + round1(state.tEst) + " tP=" + state.tPipe + " g2=" + state.g2On +
+      " tE=" + round1(state.tEst) + " tP=" + state.tPipe + " g1=" + state.g1On + " g2=" + state.g2On +
       " kwh=" + round1(state.g1Kwh) + " f=" + state.faultText);
   }
 }
