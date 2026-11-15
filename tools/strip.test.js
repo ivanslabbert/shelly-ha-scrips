@@ -11,6 +11,7 @@ const SCRIPTS = [
   "geyser-controller/geyser-controller.js",
   "house-diverter/house-diverter.js",
   "em-diverter/em-diverter.js",
+  "g2-controller/g2-controller.js",
 ];
 
 for (const rel of SCRIPTS) {

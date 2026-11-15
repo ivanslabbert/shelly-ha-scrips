@@ -4,8 +4,9 @@
 // phase-angle power regulator feeding two 2 kW house geysers:
 //   - Geyser 1 is always on the regulator. A DS18B20 (add-on, temperature:100)
 //     sits on its HOT OUTLET PIPE, so tank temperature is ESTIMATED (see tank).
-//   - Geyser 2 joins via a contactor driven by a remote Shelly 1 Mini (Switch.Set
-//     over HTTP), only on solar surplus or the afternoon catch-up.
+//   - Geyser 2 joins via a contactor on its own Shelly 1 Mini, which runs its own
+//     g2-controller script (decides from this script's status endpoint). This
+//     script only polls that relay to know the connected element kW.
 // The solar-diversion PI runs on the EM Gen3 (em-diverter): every 2 s it sends
 // the wanted diversion in kW to this script's "div" endpoint and gets back the
 // kW actually applied (for its anti-windup) and the connected element kW.
@@ -17,7 +18,6 @@
 //            static-loss feed-forward u0 so it settles exactly AT the setpoint:
 //            u = u0(SP) + (SP - T)/bandC*100; u0 = loss(SP)/g1Kw
 //   g1Guar   100 % after 15:00 if geyser 1 got < g1MinKwh today
-//   g2Catch  100 % after 15:00 if geyser 2 got < g2Min effective minutes today
 //   past     100 % in the afternoon if the tank has not reached 60 °C for 7 days
 // and then a HARD MAXIMUM: at tEst >= maxC every demand is overridden to 0 %.
 // Geyser 1's thermostat is set to 90 °C, so this software limit is what keeps
@@ -80,7 +80,6 @@ let CONFIG = {
   guar: {
     atMin: 900,    // 15:00: check what each geyser got today
     g1MinKwh: 3.0, // geyser 1 heat (estimated kWh) below this -> 100 % until met
-    g2Min: 90,     // geyser 2 effective full-power minutes below this -> catch-up
   },
 
   // ---- Tank estimate (outlet-pipe sensor) ------------------------------------
@@ -95,18 +94,13 @@ let CONFIG = {
     coolC: 0.3,        // pipe this far below its peak -> draw ended
   },
 
-  // ---- Geyser 2 contactor (remote Shelly 1 Mini) -----------------------------
+  // ---- Geyser 2 relay (its own Shelly runs g2-controller; we only read it) ----
   g2: {
-    enabled: false, // set true once geyser 2 is wired to the contactor
-    url: "http://192.168.1.24/rpc/Switch.Set?id=0",
+    enabled: false, // true once geyser 2 is wired: poll its relay for connected kW
+    url: "http://192.168.1.24/rpc/Switch.GetStatus?id=0",
+    everyMs: 4000,
     timeoutS: 3,
-    onPct: 95,        // u >= this for onMs (diversion leading) -> switch in
-    onMs: 60000,
-    offPct: 30,       // u <= this for offMs -> switch out
-    offMs: 60000,
-    minOffMs: 300000, // contactor must stay off this long before re-closing
-    toggleAfterS: 300, // contactor self-drops if not re-asserted (dead script)
-    reassertMs: 60000,
+    staleMs: 15000, // no good reading for this long -> assume geyser 2 off
   },
 
   // ---- Flat-geyser controller watch ------------------------------------------
@@ -187,24 +181,18 @@ let state = {
   // daily accumulators (persisted)
   accDay: -1,
   g1Kwh: 0.0,
-  g2Min: 0.0,
   g1Guar: false,
-  g2Catch: false,
   hot: false,        // hard maximum active
   pastTs: 0,         // unixtime the estimate last reached past.targetC (persisted)
   pastActive: false,
 
-  // geyser 2 contactor
-  g2On: false,         // confirmed by a successful Switch.Set reply
-  g2OkMs: -100000000,  // last confirmed ON
-  g2OffMs: -100000000, // when it last went off (min-off dwell)
-  g2SentOn: false,
-  g2SentMs: -100000000,
+  // geyser 2 relay (read from its Shelly)
+  g2On: false,
+  g2Ms: -100000000,  // last good reading
+  g2PollMs: -100000000,
   g2Fails: 0,
-  highMs: 0,
-  lowMs: 0,
 
-  // other-HTTP channel (G2 commands + flat watch)
+  // other-HTTP channel (G2 relay poll + flat watch)
   ohInFlight: false,
   ohReqMs: 0,
   ohKind: "",
@@ -232,7 +220,6 @@ let state = {
   kvsErr: false,
   savedT: -1000,
   savedE: -1,
-  savedG: -1,
   pub: { fault: null, text: null, mode: null, tEst: null, u: null },
   vcWarned: false,
 
@@ -428,15 +415,12 @@ function updateTank(dt) {
 
 function accumulate(dt) {
   state.g1Kwh += (state.u / 100) * CONFIG.g1Kw * dt / 3600;
-  if (state.g2On) state.g2Min += (dt / 60) * (state.u / 100);
 }
 
 function reconcileDay() {
   if (state.timeFresh && state.kvsLoaded && state.localDay !== state.accDay) {
     state.accDay = state.localDay;
     state.g1Kwh = 0;
-    state.g2Min = 0;
-    state.g2Catch = false;
     state.kvsForce = true;
     log("daily reset, day=" + state.localDay);
   }
@@ -451,13 +435,6 @@ function updateGuarantees() {
   // tank is hot (the pipe can only read below the tank): no energy top-up.
   let pipeHot = state.tPipe !== null && state.tPipe >= setpoint();
   state.g1Guar = late && state.g1Kwh < g.g1MinKwh && !pipeHot;
-  if (!late || state.g1Guar || !CONFIG.g2.enabled || state.g2Min >= g.g2Min) {
-    state.g2Catch = false;
-  } else if (state.g2Catch) {
-    if (state.tEst < setpoint() - t.hystC) state.g2Catch = false; // geyser 1 first
-  } else if (state.tEst >= setpoint()) {
-    state.g2Catch = true;
-  }
 }
 
 // Hard maximum with hysteresis on the tank estimate.
@@ -503,7 +480,6 @@ function control(dt) {
   let src = u > 0 ? "divert" : "idle";
   if (state.uTemp > u) { u = state.uTemp; src = "temp"; }
   if (state.g1Guar) { u = 100; src = "g1guar"; }
-  else if (state.g2Catch && state.g2On) { u = 100; src = "g2catch"; }
   else if (state.pastActive) { u = 100; src = "past"; }
   if (state.hot) {
     u = 0;            // hard maximum overrides everything
@@ -513,66 +489,30 @@ function control(dt) {
   state.src = src;
 }
 
-// ---- Geyser 2 contactor ----------------------------------------------------------
-
-function decideG2() {
-  let t = CONFIG.temp;
-  if (!CONFIG.g2.enabled) return false;
-  if (state.hot) return false; // can't heat geyser 2 without heating geyser 1
-  if (state.g2Catch) return true;
-  if (state.g1Guar) return false;
-  if (!state.divFresh) return false;
-  if (state.tEst < setpoint() - t.hystC) return false;
-  if (state.src !== "divert") return false; // temp band leading -> geyser 1 only
-  if (state.g2On) return state.lowMs < CONFIG.g2.offMs;
-  return state.highMs >= CONFIG.g2.onMs && state.tEst >= setpoint();
-}
-
-// Confirmed contactor state change. No gain rescale needed: the EM asks for kW
-// and uDiv is computed against the connected kW.
-function setG2State(on) {
-  if (on === state.g2On) return;
-  if (!on) state.g2OffMs = state.nowMs;
-  state.g2On = on;
-  log("g2 -> " + (on ? "ON" : "OFF"));
-}
-
-function updateG2(dt) {
-  let c = CONFIG.g2;
-  let ms = dt * 1000;
-  state.highMs = (state.src === "divert" && state.u >= c.onPct) ? state.highMs + ms : 0;
-  state.lowMs = (state.u <= c.offPct) ? state.lowMs + ms : 0;
-
-  // Without a fresh confirmation the contactor will have dropped by itself.
-  if (state.g2On && state.nowMs - state.g2OkMs > c.toggleAfterS * 1000) setG2State(false);
-
-  let want = decideG2();
-  if (want && !state.g2On && state.nowMs - state.g2OffMs < c.minOffMs) want = false;
-
-  if (!c.enabled) return;
-  let due = (want !== state.g2SentOn) || (state.nowMs - state.g2SentMs >= c.reassertMs);
-  if (due) sendG2(want);
-}
-
-// ---- Other-HTTP channel: G2 commands (priority) and the flat-script watch ---------
+// ---- Other-HTTP channel: geyser 2 relay poll (priority) and the flat watch ------
 
 function ohFree() {
   if (state.ohInFlight && state.nowMs - state.ohReqMs > 10000) state.ohInFlight = false;
   return !state.ohInFlight;
 }
 
-function sendG2(on) {
-  if (!ohFree()) return;
+// Read geyser 2's relay so uDiv is computed against the connected kW.
+function pollG2() {
   let c = CONFIG.g2;
-  let url = c.url + "&on=" + (on ? "true" : "false");
-  if (on) url = url + "&toggle_after=" + c.toggleAfterS;
-  if (!on && state.g2SentOn) state.g2OffMs = state.nowMs;
-  state.g2SentOn = on;
-  state.g2SentMs = state.nowMs;
+  if (!c.enabled) {
+    state.g2On = false;
+    return;
+  }
+  if (state.g2On && state.nowMs - state.g2Ms > c.staleMs) {
+    state.g2On = false; // unknown -> assume off (the EM's PI corrects either way)
+    log("g2 relay state stale -> assume off");
+  }
+  if (state.nowMs - state.g2PollMs < c.everyMs || !ohFree()) return;
+  state.g2PollMs = state.nowMs;
   state.ohInFlight = true;
   state.ohReqMs = state.nowMs;
-  state.ohKind = on ? "g2on" : "g2off";
-  Shelly.call("HTTP.GET", { url: url, timeout: c.timeoutS }, onOther);
+  state.ohKind = "g2";
+  Shelly.call("HTTP.GET", { url: c.url, timeout: c.timeoutS }, onOther);
 }
 
 function pollFlat() {
@@ -599,17 +539,17 @@ function onOther(res, ec, em) {
       state.flatFails = running ? 0 : state.flatFails + 1;
       return;
     }
+    let st = null;
     if (ok) {
+      try { st = JSON.parse(res.body); } catch (e) { st = null; }
+    }
+    if (st && typeof st.output === "boolean") {
       state.g2Fails = 0;
-      if (state.ohKind === "g2on") {
-        state.g2OkMs = state.nowMs;
-        setG2State(true);
-      } else {
-        setG2State(false);
-      }
+      state.g2Ms = state.nowMs;
+      if (st.output !== state.g2On) log("g2 -> " + (st.output ? "ON" : "OFF"));
+      state.g2On = st.output;
     } else {
       state.g2Fails++;
-      log("g2 cmd failed: " + (ok ? "" : em));
     }
   } catch (e) {
     print("[hdiv] onOther error: " + e);
@@ -724,7 +664,7 @@ function updateFaults() {
   if (raw("em", !state.divFresh)) list = list + ",em";
   if (raw("sensor", state.tPipe === null)) list = list + ",sensor";
   if (raw("clock", !state.timeFresh)) list = list + ",clock";
-  if (raw("g2", CONFIG.g2.enabled && state.g2Fails >= 2)) list = list + ",g2";
+  if (raw("g2", CONFIG.g2.enabled && state.g2Fails >= 3)) list = list + ",g2";
   if (raw("flat", state.flatFails >= 2)) list = list + ",flat";
   if (raw("light", state.lightErr || state.lightBad)) list = list + ",light";
   if (raw("kvs", state.kvsErr)) list = list + ",kvs";
@@ -759,7 +699,6 @@ function kvsValue() {
     t: round1(state.tEst),
     ts: state.unixtime,
     e: Math.round(state.g1Kwh * 100) / 100,
-    g: round1(state.g2Min),
     p: state.pastTs,
   });
 }
@@ -773,8 +712,7 @@ function wantSave() {
   if (state.kvsForce) return true;
   if (state.nowMs - state.kvsSavedMs < CONFIG.kvsEveryMs) return false;
   return Math.abs(state.tEst - state.savedT) >= 0.5 ||
-    Math.abs(state.g1Kwh - state.savedE) >= 0.05 ||
-    Math.abs(state.g2Min - state.savedG) >= 1;
+    Math.abs(state.g1Kwh - state.savedE) >= 0.05;
 }
 
 function saveState() {
@@ -782,7 +720,6 @@ function saveState() {
   state.kvsSavedMs = state.nowMs;
   state.savedT = state.tEst;
   state.savedE = state.g1Kwh;
-  state.savedG = state.g2Min;
   state.miscInFlight = true;
   state.miscReqMs = state.nowMs;
   Shelly.call("KVS.Set", { key: CONFIG.kvsKey, value: kvsValue() }, onKvsSave);
@@ -854,15 +791,13 @@ function onKvsLoad(res, ec, em) {
     if (v && typeof v.d === "number") {
       state.accDay = v.d;
       state.g1Kwh = typeof v.e === "number" ? v.e : 0;
-      state.g2Min = typeof v.g === "number" ? v.g : 0;
     }
     if (v) {
       // What is stored now counts as "just saved": no immediate rewrite.
       state.kvsSavedMs = state.nowMs;
       state.savedT = state.tEst;
       state.savedE = state.g1Kwh;
-      state.savedG = state.g2Min;
-    }
+        }
   } catch (e) {
     print("[hdiv] onKvsLoad error: " + e);
   }
@@ -894,6 +829,8 @@ function statusObj() {
     uTemp: round1(state.uTemp),
     src: state.src,
     g2: state.g2On,
+    sp: setpoint(),
+    em: state.divFresh,
     tEst: round1(state.tEst),
     tPipe: state.tPipe,
     faults: state.faultText,
@@ -933,11 +870,11 @@ function step() {
   updateMax();
   updatePast();
   control(dt);
-  updateG2(dt);
   checkLight();
   writeOutput();
   updateFaults();
 
+  pollG2();
   pollFlat();
   serviceMisc();
 

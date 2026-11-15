@@ -33,7 +33,6 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 | `uDiv` | Wanted diversion kW from the EM, as a % of connected element kW (1.88 or 3.76). 0 if the EM has been silent for 10 s. |
 | `uTemp` | P controller with loss feed-forward around the scheduled setpoint (`temp.sched`): `u = u0(SP) + (SP − T)/bandC × 100`. Here `u0` is the static loss at SP as a % of `g1Kw`, so at the setpoint the output exactly balances the loss and the tank **settles at the setpoint**. Only within the grid-heating window; with an unknown clock it uses the highest setpoint. |
 | G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads at or above the current setpoint**. The pipe can only read below the tank, so a hot reading is proof enough. |
-| G2 catch-up | 100 % (with geyser 2 switched in) after 15:00 if geyser 2 got less than `g2Min` effective minutes today and geyser 1 is at or above the setpoint. |
 | Pasteurise | 100 % between 13:00 and 22:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
 | **Hard maximum** | At an estimate of `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, guarantees, catch-up and pasteurisation. Heating resumes below 63 °C. Geyser 2 can't heat while this is active, because it shares the regulator, so surplus is exported. |
 
@@ -84,22 +83,19 @@ value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being 
 
 ### Geyser 2
 
-| | |
-|---|---|
-| **ON** | Diversion leads, `u` ≥ 95 % for 60 s, and the estimate is at or above the setpoint. Or the G2 catch-up is active. |
-| **OFF** | `u` ≤ 30 % for 60 s, the temperature band or G1 guarantee leads (so only geyser 1 imports), the estimate is more than 2 °C below the setpoint, or there's no diversion command from the EM. |
-| **Protection** | OFF is immediate. ON needs 5 min off first. |
-| **Bumpless** | Automatic: the EM asks for kW, and the dimmer divides by the connected kW. |
-| **Fail-safe** | Each ON carries `toggle_after: 300` and is re-asserted every 60 s, so the contactor drops if this script dies. |
-| **Until wired** | `g2.enabled` stays **`false`** until geyser 2 is wired: no commands and no catch-up. Otherwise the catch-up would heat geyser 1 from the grid every afternoon. |
+Geyser 2's contactor is decided by its own Shelly (.24, [g2-controller](../g2-controller/)), using this
+script's status endpoint. The dimmer only **polls that relay** (`g2.url`, every 4 s) to know the
+connected kW. If it gets no reading for 15 s, it assumes geyser 2 is off, and after 60 s it raises
+the `g2` fault. Set `g2.enabled: true` once geyser 2 is wired. The daily geyser 2 catch-up is gone; it
+will be replaced by a weekly pasteurisation once the geyser 1 contactor exists.
 
 ## Faults and the Shelly app
 
 | Component | Shows |
 |---|---|
 | `boolean:200` House diverter fault | OK / FAULT |
-| `text:200` House diverter faults | `OK`, or codes: `em` (no diversion command from the EM for 60 s), `sensor` (DS18B20 missing), `clock` (no NTP), `g2` (contactor not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
-| `enum:200` House heating mode | idle / divert / temp / g1guar / g2catch / past / hot |
+| `text:200` House diverter faults | `OK`, or codes: `em` (no diversion command from the EM for 60 s), `sensor` (DS18B20 missing), `clock` (no NTP), `g2` (geyser 2's relay not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
+| `enum:200` House heating mode | idle / divert / temp / g1guar / past / hot |
 | `number:200` Geyser 1 est. temp | °C |
 | `number:201` Regulator demand | % |
 | `group:200` House geysers | all of the above |

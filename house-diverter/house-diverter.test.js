@@ -22,6 +22,13 @@ function hot(h) {
   h.setPipe(30);
 }
 
+// Plenty of surplus, hot tank, no guarantees in the way.
+function sunny(h) {
+  hot(h);
+  h.state.g1Kwh = 5;
+  h.setDiv(5);
+}
+
 function near(a, b, tol, msg) {
   assert.ok(Math.abs(a - b) <= tol, (msg || "") + " expected " + b + " ± " + tol + ", got " + a);
 }
@@ -375,60 +382,6 @@ test("G1 guarantee ends once the energy is met, and is off at 22:00 / without cl
   assert.equal(h.state.g1Guar, false);
 });
 
-test("G2 catch-up needs geyser 1 hot, and only forces 100 % once G2 is confirmed on", function () {
-  const h = fresh("15:30");
-  h.CONFIG.g2.enabled = true;
-  hot(h);
-  h.run(1);
-  h.state.g1Kwh = 5; // geyser 1 satisfied
-  h.setHttpErr(h.CONFIG.g2.url); // contactor unreachable
-  h.setGrid(800);
-  h.run(3);
-  assert.equal(h.state.g2Catch, true);
-  assert.equal(h.state.g2On, false);
-  assert.notEqual(h.state.src, "g2catch", "no forced grid heat without G2");
-  h.setHttp(h.CONFIG.g2.url, 200, "{}");
-  h.state.g2SentMs = -1e9; // let the re-assert go out
-  h.run(2);
-  assert.equal(h.state.g2On, true);
-  assert.equal(h.state.src, "g2catch");
-  assert.equal(h.state.u, 100);
-});
-
-test("G2 catch-up stops when its minutes are met", function () {
-  const h = fresh("15:30");
-  h.CONFIG.g2.enabled = true;
-  hot(h);
-  h.run(1);
-  h.state.g1Kwh = 5;
-  h.state.g2Min = 90;
-  h.run(1);
-  assert.equal(h.state.g2Catch, false);
-});
-
-// ===========================================================================
-//  Geyser 2 contactor
-// ===========================================================================
-
-function sunny(h) {
-  h.CONFIG.g2.enabled = true;
-  hot(h);
-  h.state.g1Kwh = 5; // no guarantees in the way
-  h.setGrid(-3000);
-}
-
-test("G2 switches in after sustained saturation, with toggle_after", function () {
-  const h = fresh("11:00");
-  sunny(h);
-  h.run(20);
-  assert.equal(h.state.g2On, false, "not before 60 s at >= 95 %");
-  h.run(30);
-  assert.equal(h.state.g2On, true);
-  const url = h.lastCall("HTTP.GET") && h.callsOf("HTTP.GET")
-    .map((c) => c.params.url).filter((u) => u.indexOf("on=true") !== -1).pop();
-  assert.ok(url.indexOf("toggle_after=300") !== -1);
-});
-
 test("switching geyser 2 changes connected kW: the same kW command halves u", function () {
   const h = fresh("11:00");
   hot(h);
@@ -436,74 +389,12 @@ test("switching geyser 2 changes connected kW: the same kW command halves u", fu
   h.setDiv(1.0);
   h.run(2);
   near(h.state.uDiv, 1.0 / 1.88 * 100, 0.01);
-  h.state.g2OkMs = h.state.nowMs + 1e9; // confirmed, don't let it expire mid-test
-  h.setG2State(true);
-  h.run(1);
+  h.CONFIG.g2.enabled = true;
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ id: 0, output: true }));
+  h.run(3); // the relay poll sees geyser 2 connected
   near(h.state.uDiv, 1.0 / 3.76 * 100, 0.01);
   near(h.appliedKw(), 1.0, 0.01, "same kW applied either way");
 });
-
-test("G2 drops after sustained low demand", function () {
-  const h = fresh("11:00");
-  sunny(h);
-  h.run(50);
-  assert.equal(h.state.g2On, true);
-  h.setGrid(1000); // surplus gone
-  h.run(40);
-  assert.equal(h.state.g2On, false);
-});
-
-test("G2 drops immediately when the temperature band leads", function () {
-  const h = fresh("11:00");
-  sunny(h);
-  h.run(50);
-  assert.equal(h.state.g2On, true);
-  h.state.tEst = 52; // geyser 1 suddenly cold (big draw)
-  h.setPipe(30);
-  h.setGrid(1000);
-  h.run(2);
-  assert.equal(h.state.g2On, false);
-});
-
-test("min-off dwell blocks re-closing the contactor", function () {
-  const h = fresh("11:00");
-  sunny(h);
-  h.run(50);
-  h.setGrid(1000);
-  h.run(40);
-  assert.equal(h.state.g2On, false);
-  h.setGrid(-3000);
-  h.run(60); // 2 min: saturated again, but < 5 min off
-  assert.equal(h.state.g2On, false);
-  h.run(120);
-  assert.equal(h.state.g2On, true);
-});
-
-test("G2 is re-asserted every 60 s and expires without confirmation", function () {
-  const h = fresh("11:00");
-  sunny(h);
-  h.run(50);
-  assert.equal(h.state.g2On, true);
-  const n = h.callsOf("HTTP.GET").filter((c) => c.params.url.indexOf(h.CONFIG.g2.url) === 0).length;
-  h.run(31);
-  const m = h.callsOf("HTTP.GET").filter((c) => c.params.url.indexOf(h.CONFIG.g2.url) === 0).length;
-  assert.ok(m > n, "re-asserted");
-  h.setHttpErr(h.CONFIG.g2.url);
-  h.run(160); // > toggle_after
-  assert.equal(h.state.g2On, false);
-});
-
-test("disabled G2 sends nothing", function () {
-  const h = fresh("11:00");
-  sunny(h);
-  h.CONFIG.g2.enabled = false;
-  h.run(100);
-  assert.equal(h.callsOf("HTTP.GET").filter((c) => c.params.url.indexOf(h.CONFIG.g2.url) === 0).length, 0);
-});
-
-// ===========================================================================
-//  Output
-// ===========================================================================
 
 test("first Light.Set always goes out, with toggle_after while on", function () {
   const h = fresh("12:00");
@@ -591,13 +482,15 @@ test("stale grid ramps diversion down; temperature band still works", function (
 test("everything recovers after a long outage of every remote device", function () {
   const h = fresh("11:00");
   sunny(h);
+  h.CONFIG.g2.enabled = true;
   h.setDiv(null);
   h.setHttpErr(h.CONFIG.g2.url);
   h.setHttpErr(h.CONFIG.flat.url);
   h.run(2000);
   assert.equal(h.state.divFresh, false);
-  h.setGrid(-3000);
-  h.setHttp(h.CONFIG.g2.url, 200, "{}");
+  assert.equal(h.state.g2On, false);
+  h.setDiv(3.0);
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ id: 0, output: true }));
   h.setHttp(h.CONFIG.flat.url, 200, JSON.stringify({ running: true }));
   h.run(200);
   assert.equal(h.state.divFresh, true);
@@ -605,7 +498,6 @@ test("everything recovers after a long outage of every remote device", function 
   near(h.state.u, 3.0 / 3.76 * 100, 0.01, "3 kW wanted over both geysers");
   assert.equal(h.state.faultText, "OK");
 });
-
 test("cold boot with no clock, grid, or sensor still heats geyser 1", function () {
   const h = load();
   h.CONFIG.debug = false;
@@ -734,9 +626,8 @@ test("hard maximum stops all heating, even with surplus, and resumes below max -
   assert.ok(h.state.u > 0);
 });
 
-test("hard maximum overrides the G1 guarantee, G2 catch-up and pasteurisation", function () {
+test("hard maximum overrides the G1 guarantee and pasteurisation", function () {
   const h = fresh("16:00");
-  h.CONFIG.g2.enabled = true;
   h.setPipe(30);
   h.state.tEst = 66;
   h.state.g1Kwh = 0;      // guarantee would fire
@@ -745,9 +636,8 @@ test("hard maximum overrides the G1 guarantee, G2 catch-up and pasteurisation", 
   h.run(3);
   assert.equal(h.state.u, 0);
   assert.equal(h.state.src, "hot");
-  assert.equal(h.decideG2(), false);
+  assert.equal(h.statusObj().src, "hot", "geyser 2's controller sees it and disconnects");
 });
-
 test("an estimate well above the maximum raises an overtemp fault", function () {
   const h = fresh("12:00");
   h.setPipe(69); // e.g. pipe reading during a draw drags the estimate up
@@ -895,4 +785,39 @@ test("a silent EM: diversion goes to 0 after 10 s and raises the em fault after 
   assert.equal(h.state.u, 0);
   h.run(30);
   assert.ok(h.state.faultText.indexOf("em") !== -1, h.state.faultText);
+});
+
+test("geyser 2 relay poll: follows the relay, stale -> off, fault when unreachable", function () {
+  const h = fresh("11:00");
+  hot(h);
+  h.CONFIG.g2.enabled = true;
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ id: 0, output: true }));
+  h.run(3);
+  assert.equal(h.state.g2On, true);
+  assert.equal(h.connectedKw(), 3.76);
+  h.setHttpErr(h.CONFIG.g2.url);
+  h.run(10); // > 15 s without a good reading
+  assert.equal(h.state.g2On, false, "unknown -> assume off");
+  h.run(30);
+  assert.ok(h.state.faultText.indexOf("g2") !== -1, h.state.faultText);
+});
+
+test("geyser 2 disabled: no relay polls, connected kW is geyser 1 only", function () {
+  const h = fresh("11:00");
+  hot(h);
+  h.run(10);
+  assert.equal(h.callsOf("HTTP.GET").filter((c) => c.params.url.indexOf(h.CONFIG.g2.url) === 0).length, 0);
+  assert.equal(h.connectedKw(), 1.88);
+});
+
+test("status endpoint carries what geyser 2's controller needs", function () {
+  const h = fresh("12:00");
+  hot(h);
+  h.setDiv(1.0);
+  h.run(3);
+  const b = h.statusObj();
+  assert.equal(b.sp, 55);
+  assert.equal(b.em, true);
+  assert.equal(b.src, "divert");
+  assert.equal(typeof b.tEst, "number");
 });

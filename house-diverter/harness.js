@@ -20,7 +20,7 @@ const SRC_PATH = path.join(__dirname, "house-diverter.js");
 const EXPORTS = [
   "CONFIG", "state", "clamp", "curveLookup", "inWindow", "tempDemand", "lossKw", "lossCph", "setpoint", "u0", "connectedKw", "estimateDivKw", "bootEst", "readClock",
   "readPipe", "updateTank", "accumulate", "reconcileDay", "updateGuarantees",
-  "updateMax", "updatePast", "control", "decideG2", "setG2State", "updateG2", "sendG2", "pollFlat",
+  "updateMax", "updatePast", "control", "pollG2", "pollFlat",
   "onOther", "writeOutput", "checkLight", "onLightSet", "appliedKw", "onDiv", "updateFaults",
   "kvsValue", "wantSave", "saveState", "publish", "serviceMisc", "loadState",
   "onKvsLoad", "agePending", "statusObj", "onStatus", "step", "tick", "start",
