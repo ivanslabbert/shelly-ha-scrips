@@ -13,12 +13,16 @@
 //      and repeated. The median of REPEATS good pairs is kept.
 //   3. RESTORES everything (schedules on, scripts started) even if it aborts.
 // Every ON uses toggle_after, so the regulator turns itself off if this dies.
+// Safety: geyser 2's relay (.24) must stay OFF (its element has an earth fault,
+// 2026-11-15) and geyser 1's contactor (.25) must be ON; checked before every step.
 // Prints the table and an `out.curve` to paste into house-diverter.js CONFIG.
 
 const DIMMER = process.argv[2] || "192.168.1.23";
 const EM = process.argv[3] || "192.168.1.21";
 const FLAT = process.argv[4] || "192.168.1.22";
-const STEPS = [10, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 70, 80, 90, 100];
+const G1 = "192.168.1.25"; // geyser 1 contactor: must be on
+const G2 = "192.168.1.24"; // geyser 2 contactor: must be OFF
+const STEPS = [10, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 70, 80, 90, 100];
 const SETTLE_ON_MS = 8000;
 const SETTLE_OFF_MS = 6000;
 const SAMPLES = 3;
@@ -80,6 +84,17 @@ async function pause() {
   return saved;
 }
 
+// Only geyser 1 may be on the regulator.
+async function checkContactors() {
+  const g2 = await get(G2, "Switch.GetStatus?id=0");
+  if (g2.output !== false) {
+    await light(false).catch(() => {});
+    throw new Error("geyser 2 relay is ON — aborted (its element must not be energised)");
+  }
+  const g1 = await get(G1, "Switch.GetStatus?id=0");
+  if (g1.output !== true) throw new Error("geyser 1 contactor (.25) is off — aborted");
+}
+
 // Make sure nothing restarted the flat controller mid-sweep.
 async function ensurePaused() {
   const st = await get(FLAT, "Script.GetStatus?id=1").catch(() => ({}));
@@ -112,6 +127,7 @@ async function measureStep(b, offBefore) {
   let off0 = offBefore;
   for (let t = 0; t < MAX_TRIES && good.length < REPEATS; t++) {
     const clean = await ensurePaused();
+    await checkContactors();
     await light(true, b);
     await sleep(SETTLE_ON_MS);
     const pOn = await gridAvg();
@@ -155,6 +171,7 @@ function buildCurve(rows) {
 }
 
 async function main() {
+  await checkContactors();
   const saved = await pause();
   console.log("controllers paused; sweeping " + STEPS.length + " steps");
   const rows = [];
