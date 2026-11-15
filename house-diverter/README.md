@@ -87,7 +87,7 @@ value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being 
 | | |
 |---|---|
 | **ON** | Diversion leads, `u` ≥ 95 % for 60 s, and the estimate is at or above the setpoint. Or the G2 catch-up is active. |
-| **OFF** | `u` ≤ 30 % for 60 s, the temperature band or G1 guarantee leads (so only geyser 1 imports), the estimate is below 53 °C, or the grid reading is unknown. |
+| **OFF** | `u` ≤ 30 % for 60 s, the temperature band or G1 guarantee leads (so only geyser 1 imports), the estimate is more than 2 °C below the setpoint, or there's no diversion command from the EM. |
 | **Protection** | OFF is immediate. ON needs 5 min off first. |
 | **Bumpless** | Automatic: the EM asks for kW, and the dimmer divides by the connected kW. |
 | **Fail-safe** | Each ON carries `toggle_after: 300` and is re-asserted every 60 s, so the contactor drops if this script dies. |
@@ -160,7 +160,7 @@ To redo it:
 - guarantees
 - geyser 2 timing, dwell, bumpless switching, re-assert and expiry
 - output hysteresis and re-assert
-- grid loss and recovery after long outages
+- EM silence and recovery after long outages
 - fault debounce and virtual-component publishing
 - the status endpoint
 - **≤ 4 RPC calls in flight** (Shelly's limit is 5)
