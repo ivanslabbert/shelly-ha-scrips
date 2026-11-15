@@ -86,22 +86,6 @@ test("static loss model: UA x (T - ambient)", function () {
   assert.equal(h.lossKw(10), 0, "never negative");
 });
 
-test("divStep rises on export and holds the integral at saturation", function () {
-  const h = fresh();
-  let r = h.divStep(1.0, 2, 0); // exporting 1 kW
-  assert.ok(r.u > 0 && r.i > 0);
-  r = h.divStep(1.0, 2, 100); // already saturated, still exporting
-  assert.equal(r.u, 100);
-  assert.equal(r.i, 100);
-  r = h.divStep(-1.0, 2, 0); // importing at zero output
-  assert.equal(r.u, 0);
-  assert.equal(r.i, 0);
-});
-
-// ===========================================================================
-//  Selector, tracking, no windup
-// ===========================================================================
-
 test("diversion leads while exporting with a hot tank", function () {
   const h = fresh("12:00");
   hot(h);
@@ -122,20 +106,17 @@ test("temperature band leads when the tank is cold and nothing is exported", fun
   assert.equal(h.state.u, 100);
 });
 
-test("while temp leads the diversion integral tracks u (bumpless handover)", function () {
+test("while temp leads, the endpoint reports the applied kW (for the EM's tracking)", function () {
   const h = fresh("12:00");
-  h.state.tEst = 55 - (50 - h.u0(55)) / 50; // uTemp = 50
+  h.state.tEst = 54; // uTemp = u0 + 50
   h.setPipe(30);
-  h.CONFIG.tank.litres = 1e9; // freeze the estimate (keeps the loss feed-forward)
-  h.setGrid(0); // grid at setpoint
-  h.run(20);
+  h.CONFIG.tank.litres = 1e9;
+  h.setDiv(0.2);
+  h.run(3);
   assert.equal(h.state.src, "temp");
-  near(h.state.uDiv, 50, 2, "uDiv tracks u");
-  // Export appears: diversion takes over from ~50 %, not from 0.
-  h.setGrid(-500);
-  h.run(2); // the new reading is fetched at the end of a step, used on the next
-  assert.equal(h.state.src, "divert");
-  assert.ok(h.state.u >= 50);
+  const r = h.sendDiv(0.2);
+  near(r.applied, h.state.u / 100 * 1.88, 0.001);
+  assert.equal(r.max, 1.88);
 });
 
 test("no windup: after a sunny spell, import pulls the output down fast", function () {
@@ -448,13 +429,18 @@ test("G2 switches in after sustained saturation, with toggle_after", function ()
   assert.ok(url.indexOf("toggle_after=300") !== -1);
 });
 
-test("switch-in halves the diversion integral; switch-out doubles it", function () {
-  const h = fresh();
-  h.state.iDiv = 80;
+test("switching geyser 2 changes connected kW: the same kW command halves u", function () {
+  const h = fresh("11:00");
+  hot(h);
+  h.state.g1Kwh = 5;
+  h.setDiv(1.0);
+  h.run(2);
+  near(h.state.uDiv, 1.0 / 1.88 * 100, 0.01);
+  h.state.g2OkMs = h.state.nowMs + 1e9; // confirmed, don't let it expire mid-test
   h.setG2State(true);
-  assert.equal(h.state.iDiv, 40);
-  h.setG2State(false);
-  assert.equal(h.state.iDiv, 80);
+  h.run(1);
+  near(h.state.uDiv, 1.0 / 3.76 * 100, 0.01);
+  near(h.appliedKw(), 1.0, 0.01, "same kW applied either way");
 });
 
 test("G2 drops after sustained low demand", function () {
@@ -593,9 +579,9 @@ test("stale grid ramps diversion down; temperature band still works", function (
   h.setGrid(-3000);
   h.run(30);
   assert.equal(h.state.u, 100);
-  h.setHttpErr(h.CONFIG.em.url);
+  h.setDiv(null);
   h.run(30);
-  assert.equal(h.state.gridFresh, false);
+  assert.equal(h.state.divFresh, false);
   assert.equal(h.state.uDiv, 0);
   h.state.tEst = 50;
   h.run(1);
@@ -605,18 +591,18 @@ test("stale grid ramps diversion down; temperature band still works", function (
 test("everything recovers after a long outage of every remote device", function () {
   const h = fresh("11:00");
   sunny(h);
-  h.setHttpErr(h.CONFIG.em.url);
+  h.setDiv(null);
   h.setHttpErr(h.CONFIG.g2.url);
   h.setHttpErr(h.CONFIG.flat.url);
   h.run(2000);
-  assert.equal(h.state.gridFresh, false);
+  assert.equal(h.state.divFresh, false);
   h.setGrid(-3000);
   h.setHttp(h.CONFIG.g2.url, 200, "{}");
   h.setHttp(h.CONFIG.flat.url, 200, JSON.stringify({ running: true }));
   h.run(200);
-  assert.equal(h.state.gridFresh, true);
-  assert.equal(h.state.u, 100);
+  assert.equal(h.state.divFresh, true);
   assert.equal(h.state.g2On, true);
+  near(h.state.u, 3.0 / 3.76 * 100, 0.01, "3 kW wanted over both geysers");
   assert.equal(h.state.faultText, "OK");
 });
 
@@ -648,14 +634,14 @@ test("a missing sensor is raised after 60 s and cleared when it returns", functi
   assert.equal(h.state.faultText, "OK");
 });
 
-test("faults list grid, clock and flat-script problems", function () {
+test("faults list EM-link, clock and flat-script problems", function () {
   const h = fresh("12:00");
   hot(h);
   h.clearSys();
-  h.setHttpErr(h.CONFIG.em.url);
+  h.setDiv(null);
   h.setHttp(h.CONFIG.flat.url, 200, JSON.stringify({ running: false }));
   h.run(150);
-  assert.equal(h.state.faultText, "grid,clock,flat");
+  assert.equal(h.state.faultText, "em,clock,flat");
 });
 
 test("virtual-component publishing writes only on change", function () {
@@ -695,7 +681,7 @@ test("status endpoint reports diversion power only while diverting", function ()
   assert.equal(body.kw, 0);
 });
 
-test("never more than 4 RPC calls in flight (Shelly limit is 5)", function () {
+test("never more than 3 RPC calls in flight (Shelly limit is 5)", function () {
   const h = fresh("11:00");
   sunny(h);
   h.defer(true);
@@ -704,7 +690,7 @@ test("never more than 4 RPC calls in flight (Shelly limit is 5)", function () {
     if (i % 3 === 0) h.flush(); // slow devices: replies arrive late
   }
   h.flush();
-  assert.ok(h.maxInFlight() <= 4, "max in flight " + h.maxInFlight());
+  assert.ok(h.maxInFlight() <= 3, "max in flight " + h.maxInFlight());
 });
 
 test("start() sets exactly one repeating timer and registers the endpoint", function () {
@@ -878,4 +864,35 @@ test("with wholeSteps the light follows the command (no mismatch)", function () 
   assert.equal(h.state.faultText, "OK");
   const b = h.lastCall("Light.Set").brightness;
   assert.equal(b, Math.round(b));
+});
+
+test("div endpoint: parses kw, ignores junk, reports applied and max", function () {
+  const h = fresh("12:00");
+  hot(h);
+  let r = h.sendDiv(1.5);
+  assert.equal(h.state.divKw, 1.5);
+  assert.equal(h.state.divFresh, true);
+  assert.equal(r.max, 1.88);
+  h.sendDiv(-2);
+  assert.equal(h.state.divKw, 0, "negative clamps to 0");
+  const res = { send: function () {} };
+  h.onDiv({ query: "kw=abc" }, res);
+  assert.equal(h.state.divKw, 0, "junk ignored");
+  h.onDiv({}, res);
+  assert.equal(res.code, 200);
+});
+
+test("a silent EM: diversion goes to 0 after 10 s and raises the em fault after 60 s", function () {
+  const h = fresh("12:00");
+  hot(h);
+  h.state.g1Kwh = 5;
+  h.setDiv(1.0);
+  h.run(5);
+  assert.ok(h.state.u > 0);
+  h.setDiv(null);
+  h.run(6); // 12 s
+  assert.equal(h.state.divFresh, false);
+  assert.equal(h.state.u, 0);
+  h.run(30);
+  assert.ok(h.state.faultText.indexOf("em") !== -1, h.state.faultText);
 });

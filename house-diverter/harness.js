@@ -18,11 +18,10 @@ const path = require("path");
 const SRC_PATH = path.join(__dirname, "house-diverter.js");
 
 const EXPORTS = [
-  "CONFIG", "state", "clamp", "curveLookup", "inWindow", "tempDemand", "lossKw", "lossCph", "setpoint", "u0", "divStep",
-  "trackIntegral", "connectedKw", "estimateDivKw", "bootEst", "readClock",
+  "CONFIG", "state", "clamp", "curveLookup", "inWindow", "tempDemand", "lossKw", "lossCph", "setpoint", "u0", "connectedKw", "estimateDivKw", "bootEst", "readClock",
   "readPipe", "updateTank", "accumulate", "reconcileDay", "updateGuarantees",
   "updateMax", "updatePast", "control", "decideG2", "setG2State", "updateG2", "sendG2", "pollFlat",
-  "onOther", "writeOutput", "checkLight", "onLightSet", "fetchGrid", "onGrid", "updateFaults",
+  "onOther", "writeOutput", "checkLight", "onLightSet", "appliedKw", "onDiv", "updateFaults",
   "kvsValue", "wantSave", "saveState", "publish", "serviceMisc", "loadState",
   "onKvsLoad", "agePending", "statusObj", "onStatus", "step", "tick", "start",
 ];
@@ -40,6 +39,7 @@ function load(opts) {
   const http = {}; // url prefix -> { ec, em, result }
   const queue = []; // deferred callbacks
   let deferred = false;
+  let divKw = null; // diversion command the "EM" sends before every step (null = silent)
   let inFlight = 0;
   let maxInFlight = 0;
 
@@ -148,8 +148,15 @@ function load(opts) {
     setHttpErr: function (prefix, ec) {
       http[prefix] = { ec: ec || -114, em: "err", result: null };
     },
-    setGrid: function (watts) {
-      h.setHttp(api.CONFIG.em.url, 200, JSON.stringify({ act_power: watts }));
+    // Diversion command from the EM, re-sent before every run() step like the
+    // real EM does every 2 s. null = the EM is silent.
+    setDiv: function (kw) { divKw = kw; },
+    // Old tests think in grid watts: export -> that many kW wanted, import -> 0.
+    setGrid: function (watts) { divKw = watts < 0 ? -watts / 1000 : 0; },
+    sendDiv: function (kw) {
+      const res = { send: function () {} };
+      api.onDiv({ query: "kw=" + kw }, res);
+      return JSON.parse(res.body);
     },
     defer: function (on) { deferred = on; },
     flush: function () {
@@ -164,7 +171,10 @@ function load(opts) {
       return c.length ? c[c.length - 1].params : undefined;
     },
     run: function (n) {
-      for (let i = 0; i < n; i++) api.step();
+      for (let i = 0; i < n; i++) {
+        if (divKw !== null) h.sendDiv(divKw);
+        api.step();
+      }
     },
   });
   return h;

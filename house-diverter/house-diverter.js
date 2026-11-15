@@ -6,10 +6,12 @@
 //     sits on its HOT OUTLET PIPE, so tank temperature is ESTIMATED (see tank).
 //   - Geyser 2 joins via a contactor driven by a remote Shelly 1 Mini (Switch.Set
 //     over HTTP), only on solar surplus or the afternoon catch-up.
-// Grid power is polled over HTTP from a Shelly EM Gen3 (em1:0, +import/-export).
+// The solar-diversion PI runs on the EM Gen3 (em-diverter): every 2 s it sends
+// the wanted diversion in kW to this script's "div" endpoint and gets back the
+// kW actually applied (for its anti-windup) and the connected element kW.
 //
 // Control: several demands, the GREATEST wins (u = max):
-//   uDiv     diversion PI on grid power (SP 0 kW) -> soaks export
+//   uDiv     wanted diversion kW from the EM, as % of connected element kW
 //   uTemp    P controller on the tank estimate around a SCHEDULED setpoint
 //            (50 °C 04:00-10:00 and 20:00-22:00, 55 °C 10:00-20:00), with a
 //            static-loss feed-forward u0 so it settles exactly AT the setpoint:
@@ -20,8 +22,8 @@
 // and then a HARD MAXIMUM: at tEst >= maxC every demand is overridden to 0 %.
 // Geyser 1's thermostat is set to 90 °C, so this software limit is what keeps
 // the tank (and geyser 2, which shares the regulator) from overheating.
-// While uTemp leads, the diversion integral TRACKS u (back-calculation), so
-// handover is bumpless and nothing winds up. uTemp has no integral -> no windup.
+// uTemp has no integral; the EM's PI tracks the applied kW, so handovers are
+// bumpless and nothing winds up on either device.
 // u is % of CONNECTED element power (linear in kW); a calibrated curve maps it to
 // dimmer brightness (the regulator is non-linear, cuts off above 0 V, saturates
 // below 10 V).
@@ -36,34 +38,19 @@
 // Engine: Shelly mJS (ES5.1 subset). `let` only, no arrow functions, no classes,
 // no closures over locals, NO HOISTING (every function is declared before the
 // single top-level start() call at the bottom). <= 5 RPC calls in flight: this
-// script uses at most 4 channels (EM GET, other HTTP, Light.Set, misc local).
+// script uses at most 3 channels (other HTTP, Light.Set, misc local).
 
 // ===========================================================================
 //  VARIABLE SECTION — edit everything in here.
 // ===========================================================================
 let CONFIG = {
-  // ---- Grid meter (remote EM Gen3) ----------------------------------------
-  em: {
-    url: "http://192.168.1.21/rpc/EM1.GetStatus?id=0",
-    timeoutS: 2,
-    scale: 1.0, // act_power sign: +import / -export. -1 flips CT polarity.
-  },
-  gridMaxAgeMs: 10000, // older grid reading -> unknown (diversion ramps to 0)
+  // ---- Diversion command from the EM (em-diverter) --------------------------
+  divMaxAgeMs: 10000,  // no command for this long -> diversion 0 (EM silent)
   sampleMs: 2000,      // control loop period
 
   // ---- Elements (kW) -------------------------------------------------------
   g1Kw: 1.88, // measured at full output (calibration sweep 2026-11-14)
   g2Kw: 1.88, // assumed equal to geyser 1 (2 kW nominal)
-
-  // ---- Diversion PI on grid power -------------------------------------------
-  div: {
-    sp: 0.0,          // target grid kW (0.1 = keep ~100 W import margin)
-    kp: 10.0,         // %/kW
-    ki: 2.0,          // %/kW/s
-    direction: 1,     // -1 if the loop runs backwards (CT reversed)
-    trackS: 5,        // back-calculation tracking time constant (s)
-    staleRampPctS: 5, // grid unknown -> ramp diversion down at this %/s
-  },
 
   // ---- Geyser 1 minimum temperature (proportional band) --------------------
   temp: {
@@ -172,11 +159,9 @@ let state = {
   ticks: 0,
 
   // grid
-  gridW: 0.0,
-  gridTs: 0,
-  gridFresh: false,
-  emInFlight: false,
-  emReqMs: 0,
+  divKw: 0.0,        // wanted diversion kW from the EM
+  divTs: -100000000, // nowMs of the last command
+  divFresh: false,
 
   // clock
   minOfDay: 0,
@@ -185,7 +170,6 @@ let state = {
   timeFresh: false,
 
   // controllers
-  iDiv: 0.0,
   uDiv: 0.0,
   uTemp: 0.0,
   u: 0.0,
@@ -253,7 +237,7 @@ let state = {
   vcWarned: false,
 
   // faults: raw-since timestamps (-1 = not present) and the active list
-  since: { grid: -1, sensor: -1, clock: -1, g2: -1, flat: -1, light: -1, kvs: -1, overtemp: -1 },
+  since: { em: -1, sensor: -1, clock: -1, g2: -1, flat: -1, light: -1, kvs: -1, overtemp: -1 },
   faultText: "OK",
 };
 
@@ -340,23 +324,6 @@ function tempDemand(tEst, active) {
   let t = CONFIG.temp;
   let sp = setpoint();
   return clamp(u0(sp) + (sp - tEst) / t.bandC * 100, 0, 100);
-}
-
-// One diversion PI step with clamping anti-windup: the integral may grow until
-// the output saturates, but not beyond (it never freezes short of 100 %).
-// Returns {u, i}.
-function divStep(e, dt, iPrev) {
-  let d = CONFIG.div;
-  let P = d.kp * e;
-  let iNew = iPrev + d.ki * e * dt;
-  if (e > 0 && P + iNew > 100) iNew = Math.max(iPrev, 100 - P);
-  iNew = clamp(iNew, 0, 100);
-  return { u: clamp(P + iNew, 0, 100), i: iNew };
-}
-
-// Back-calculation: pull a losing controller's integral towards the selected u.
-function trackIntegral(i, uSel, uOwn, dt) {
-  return clamp(i + (uSel - uOwn) * dt / CONFIG.div.trackS, 0, 100);
 }
 
 function connectedKw() {
@@ -530,16 +497,7 @@ function control(dt) {
   if (state.kvsPendT !== null && state.nowMs < 60000) tempActive = false;
   state.uTemp = tempDemand(state.tEst, tempActive);
 
-  if (state.gridFresh) {
-    let pv = state.gridW / 1000.0;
-    let e = CONFIG.div.direction * (CONFIG.div.sp - pv);
-    let r = divStep(e, dt, state.iDiv);
-    state.iDiv = r.i;
-    state.uDiv = r.u;
-  } else {
-    state.iDiv = Math.max(0, state.iDiv - CONFIG.div.staleRampPctS * dt);
-    state.uDiv = state.iDiv;
-  }
+  state.uDiv = state.divFresh ? clamp(state.divKw / connectedKw() * 100, 0, 100) : 0;
 
   let u = state.uDiv;
   let src = u > 0 ? "divert" : "idle";
@@ -550,16 +508,9 @@ function control(dt) {
   if (state.hot) {
     u = 0;            // hard maximum overrides everything
     src = "hot";
-    state.iDiv = 0;   // restart diversion from zero when the limit releases
   }
   state.u = u;
   state.src = src;
-
-  // Bumpless handover: while the temperature band leads, keep the diversion
-  // integral just under u instead of letting it sit at 0.
-  if (src === "temp" && u > state.uDiv) {
-    state.iDiv = trackIntegral(state.iDiv, u, state.uDiv, dt);
-  }
 }
 
 // ---- Geyser 2 contactor ----------------------------------------------------------
@@ -570,24 +521,18 @@ function decideG2() {
   if (state.hot) return false; // can't heat geyser 2 without heating geyser 1
   if (state.g2Catch) return true;
   if (state.g1Guar) return false;
-  if (!state.gridFresh) return false;
+  if (!state.divFresh) return false;
   if (state.tEst < setpoint() - t.hystC) return false;
   if (state.src !== "divert") return false; // temp band leading -> geyser 1 only
   if (state.g2On) return state.lowMs < CONFIG.g2.offMs;
   return state.highMs >= CONFIG.g2.onMs && state.tEst >= setpoint();
 }
 
-// Confirmed contactor state change. Rescale the diversion integral so connected
-// kW x demand stays roughly constant (bumpless gain change).
+// Confirmed contactor state change. No gain rescale needed: the EM asks for kW
+// and uDiv is computed against the connected kW.
 function setG2State(on) {
   if (on === state.g2On) return;
-  let r = CONFIG.g1Kw / (CONFIG.g1Kw + CONFIG.g2Kw);
-  if (on) {
-    state.iDiv = clamp(state.iDiv * r, 0, 100);
-  } else {
-    state.iDiv = clamp(state.iDiv / r, 0, 100);
-    state.g2OffMs = state.nowMs;
-  }
+  if (!on) state.g2OffMs = state.nowMs;
   state.g2On = on;
   log("g2 -> " + (on ? "ON" : "OFF"));
 }
@@ -731,30 +676,36 @@ function onLightSet(res, ec, em) {
   }
 }
 
-// ---- Grid fetch -------------------------------------------------------------------
+// ---- Diversion command from the EM ------------------------------------------------
 
-function fetchGrid() {
-  if (state.emInFlight) {
-    if (state.nowMs - state.emReqMs > CONFIG.em.timeoutS * 1000 + 5000) {
-      state.emInFlight = false;
-    } else {
-      return;
-    }
-  }
-  state.emInFlight = true;
-  state.emReqMs = state.nowMs;
-  Shelly.call("HTTP.GET", { url: CONFIG.em.url, timeout: CONFIG.em.timeoutS }, onGrid);
+// kW actually applied over the last tick (0 while the light is off).
+function appliedKw() {
+  return state.outOn ? state.u / 100 * connectedKw() : 0;
 }
 
-function onGrid(res, ec, em) {
-  state.emInFlight = false;
-  if (ec !== 0 || !res || res.code !== 200) return;
-  let st = null;
-  try { st = JSON.parse(res.body); } catch (e) { return; }
-  if (!st || typeof st.act_power !== "number") return;
-  state.gridW = st.act_power * CONFIG.em.scale;
-  state.gridTs = state.nowMs;
-  state.gridFresh = true;
+// GET /script/<id>/div?kw=<kW>  ->  {applied, max}
+function onDiv(req, res) {
+  let q = (req && typeof req.query === "string") ? req.query : "";
+  let i = q.indexOf("kw=");
+  let kw = null;
+  if (i >= 0) {
+    let v = q.slice(i + 3);
+    let amp = v.indexOf("&");
+    if (amp >= 0) v = v.slice(0, amp);
+    try { kw = JSON.parse(v); } catch (e) { kw = null; }
+  }
+  if (typeof kw === "number") {
+    state.divKw = kw > 0 ? kw : 0;
+    state.divTs = state.nowMs;
+    state.divFresh = true;
+  }
+  res.code = 200;
+  res.headers = [["Content-Type", "application/json"]];
+  res.body = JSON.stringify({
+    applied: Math.round(appliedKw() * 1000) / 1000,
+    max: connectedKw(),
+  });
+  res.send();
 }
 
 // ---- Faults -----------------------------------------------------------------------
@@ -770,7 +721,7 @@ function raw(key, present) {
 
 function updateFaults() {
   let list = "";
-  if (raw("grid", !state.gridFresh)) list = list + ",grid";
+  if (raw("em", !state.divFresh)) list = list + ",em";
   if (raw("sensor", state.tPipe === null)) list = list + ",sensor";
   if (raw("clock", !state.timeFresh)) list = list + ",clock";
   if (raw("g2", CONFIG.g2.enabled && state.g2Fails >= 2)) list = list + ",g2";
@@ -970,9 +921,9 @@ function step() {
     state.kvsLoaded = true; // KVS.Get never answered: carry on with defaults
     log("KVS load timed out");
   }
-  if (state.gridFresh && state.nowMs - state.gridTs > CONFIG.gridMaxAgeMs) {
-    state.gridFresh = false;
-    log("grid stale");
+  if (state.divFresh && state.nowMs - state.divTs > CONFIG.divMaxAgeMs) {
+    state.divFresh = false;
+    log("no diversion command from the EM");
   }
 
   reconcileDay();
@@ -987,12 +938,11 @@ function step() {
   writeOutput();
   updateFaults();
 
-  fetchGrid();
   pollFlat();
   serviceMisc();
 
   if (CONFIG.debug && state.ticks % CONFIG.logEveryTicks === 0) {
-    log("g=" + Math.round(state.gridW) + " u=" + Math.round(state.u) + " " + state.src +
+    log("dkw=" + state.divKw + " u=" + Math.round(state.u) + " " + state.src +
       " div=" + Math.round(state.uDiv) + " tmp=" + Math.round(state.uTemp) +
       " tE=" + round1(state.tEst) + " tP=" + state.tPipe + " g2=" + state.g2On +
       " kwh=" + round1(state.g1Kwh) + " f=" + state.faultText);
@@ -1011,6 +961,7 @@ function start() {
   state.tEst = bootEst();
   loadState();
   HTTPServer.registerEndpoint("status", onStatus);
+  HTTPServer.registerEndpoint("div", onDiv);
   Timer.set(CONFIG.sampleMs, true, tick);
   log("started");
 }

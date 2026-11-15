@@ -20,7 +20,7 @@ regulator.
 |---|---|
 | Controller | Dimmer 0/1-10V PM Gen3 (.23). `light:0` 0-10 V → regulator. The dimmer's relay is **not** in the power path (the load is too big). |
 | Sensor | DS18B20 on the add-on, `temperature:100`, on geyser 1's **hot outlet pipe** |
-| Grid | EM Gen3 (.21), `em1:0`, read over HTTP every 2 s |
+| Diversion | The PI runs on the EM Gen3 (.21, [em-diverter](../em-diverter/)). Every 2 s it calls `GET /script/1/div?kw=<kW>`, and gets back `{applied, max}` for its anti-windup. |
 | Geyser 2 | Contactor on a 1 Mini Gen3 (.24), `Switch.Set` over HTTP |
 | Flat watch | The flat controller's script on .22, polled every 60 s |
 
@@ -30,7 +30,7 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 
 | Demand | Meaning |
 |---|---|
-| `uDiv` | Diversion PI on grid power (setpoint 0 kW). Rises while exporting. |
+| `uDiv` | Wanted diversion kW from the EM, as a % of connected element kW (1.88 or 3.76). 0 if the EM has been silent for 10 s. |
 | `uTemp` | P controller with loss feed-forward around the scheduled setpoint (`temp.sched`): `u = u0(SP) + (SP − T)/bandC × 100`. Here `u0` is the static loss at SP as a % of `g1Kw`, so at the setpoint the output exactly balances the loss and the tank **settles at the setpoint**. Only within the grid-heating window; with an unknown clock it uses the highest setpoint. |
 | G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads at or above the current setpoint**. The pipe can only read below the tank, so a hot reading is proof enough. |
 | G2 catch-up | 100 % (with geyser 2 switched in) after 15:00 if geyser 2 got less than `g2Min` effective minutes today and geyser 1 is at or above the setpoint. |
@@ -42,9 +42,9 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 - **Why a selector:** when exporting, diversion wins and pulls export to zero. When the tank is cold and
   there's no surplus, the temperature band wins and imports. There are no mode switches, and the handover
   is smooth.
-- **Anti-windup:** the temperature band has no integral, so it can't wind up. While it leads, the
-  diversion integral *tracks* `u` (back-calculation), so diversion takes over from the current output.
-  The diversion integral is also clamped where its output saturates.
+- **Anti-windup:** the temperature controller has no integral. The EM's PI tracks the kW the dimmer
+  actually applied, so it neither winds up against the 65 °C limit nor drops out when the temperature
+  controller leads.
 - **Output:** `u` goes through the calibrated `out.curve`, then to `Light.Set` brightness. This corrects
   for the regulator's non-linear response, its cut-off above 0 V, and saturation below 10 V. There's
   on/off hysteresis at the cut-off (on at 3 %, off below 1 %).
@@ -89,7 +89,7 @@ value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being 
 | **ON** | Diversion leads, `u` ≥ 95 % for 60 s, and the estimate is at or above the setpoint. Or the G2 catch-up is active. |
 | **OFF** | `u` ≤ 30 % for 60 s, the temperature band or G1 guarantee leads (so only geyser 1 imports), the estimate is below 53 °C, or the grid reading is unknown. |
 | **Protection** | OFF is immediate. ON needs 5 min off first. |
-| **Bumpless** | The diversion integral is halved on switch-in and doubled on switch-out. |
+| **Bumpless** | Automatic: the EM asks for kW, and the dimmer divides by the connected kW. |
 | **Fail-safe** | Each ON carries `toggle_after: 300` and is re-asserted every 60 s, so the contactor drops if this script dies. |
 | **Until wired** | `g2.enabled` stays **`false`** until geyser 2 is wired: no commands and no catch-up. Otherwise the catch-up would heat geyser 1 from the grid every afternoon. |
 
@@ -98,7 +98,7 @@ value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being 
 | Component | Shows |
 |---|---|
 | `boolean:200` House diverter fault | OK / FAULT |
-| `text:200` House diverter faults | `OK`, or codes: `grid` (EM unreachable), `sensor` (DS18B20 missing), `clock` (no NTP), `g2` (contactor not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
+| `text:200` House diverter faults | `OK`, or codes: `em` (no diversion command from the EM for 60 s), `sensor` (DS18B20 missing), `clock` (no NTP), `g2` (contactor not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
 | `enum:200` House heating mode | idle / divert / temp / g1guar / g2catch / past / hot |
 | `number:200` Geyser 1 est. temp | °C |
 | `number:201` Regulator demand | % |
@@ -117,7 +117,7 @@ Status JSON (read by the flat controller): `http://192.168.1.23/script/1/status`
 | Failure | Behaviour |
 |---|---|
 | Power outage | Outputs come up **off** (`initial_state`). The script runs on startup, and the first commands are always sent and then re-asserted. A Shelly schedule also calls `Script.Start` every 5 min as a watchdog (it needs a valid clock). |
-| EM / Wi-Fi down | Diversion ramps to 0 and geyser 2 drops. The temperature band and guarantees keep running. Retried every tick, indefinitely. |
+| EM / Wi-Fi down | No command for 10 s, so diversion goes to 0 and geyser 2 drops. The temperature controller and guarantees keep running. The EM keeps retrying every tick. |
 | No clock | The temperature window is treated as open. Guarantees pause. |
 | Sensor missing | The estimate runs on the model alone. Fault `sensor`. |
 | This script dies | The light drops within `toggle_after` (120 s) and the contactor within 300 s. The schedule restarts the script. |
