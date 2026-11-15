@@ -11,7 +11,8 @@ regulator.
 - Enforces a **hard 65 °C maximum**. Geyser 1's thermostat is set to **90 °C**, so this software limit
   is what stops the tank overheating on sunny days.
 - **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days.
-- Switches **geyser 2** in via a contactor only on solar surplus, or for the afternoon catch-up.
+- Gives geyser 2's own controller ([g2-controller](../g2-controller/)) what it needs to connect geyser 2
+  on solar surplus, and counts geyser 2's kW when it's connected.
 - Reports faults to the Shelly app through virtual components.
 
 ## Hardware
@@ -34,7 +35,7 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 | `uTemp` | P controller with loss feed-forward around the scheduled setpoint (`temp.sched`): `u = u0(SP) + (SP − T)/bandC × 100`. Here `u0` is the static loss at SP as a % of `g1Kw`, so at the setpoint the output exactly balances the loss and the tank **settles at the setpoint**. Only within the grid-heating window; with an unknown clock it uses the highest setpoint. |
 | G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads at or above the current setpoint**. The pipe can only read below the tank, so a hot reading is proof enough. |
 | Pasteurise | 100 % between 13:00 and 22:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
-| **Hard maximum** | At an estimate of `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, guarantees, catch-up and pasteurisation. Heating resumes below 63 °C. Geyser 2 can't heat while this is active, because it shares the regulator, so surplus is exported. |
+| **Hard maximum** | At an estimate of `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, the G1 top-up and pasteurisation. Heating resumes below 63 °C. Geyser 2 can't heat while this is active, because it shares the regulator, so surplus is exported. |
 
 - `u` is a percentage of the **connected** element power (2 kW, or 4 kW with geyser 2 in). That keeps
   the PI's gain the same whichever geysers are connected.
