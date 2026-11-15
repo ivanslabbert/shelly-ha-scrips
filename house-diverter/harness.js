@@ -22,7 +22,7 @@ const EXPORTS = [
   "trackIntegral", "connectedKw", "estimateDivKw", "bootEst", "readClock",
   "readPipe", "updateTank", "accumulate", "reconcileDay", "updateGuarantees",
   "updateMax", "updatePast", "control", "decideG2", "setG2State", "updateG2", "sendG2", "pollFlat",
-  "onOther", "writeOutput", "onLightSet", "fetchGrid", "onGrid", "updateFaults",
+  "onOther", "writeOutput", "checkLight", "onLightSet", "fetchGrid", "onGrid", "updateFaults",
   "kvsValue", "wantSave", "saveState", "publish", "serviceMisc", "loadState",
   "onKvsLoad", "agePending", "statusObj", "onStatus", "step", "tick", "start",
 ];
@@ -65,6 +65,18 @@ function load(opts) {
     if (method === "KVS.Set") {
       kvs[params.key] = params.value;
       return [{ etag: "e", rev: 1 }, 0, ""];
+    }
+    if (method === "Light.Set") {
+      // Mirror onto light status like the device; optionally mimic fw 2.0.3,
+      // which silently ignores fractional brightness.
+      const cur = statuses["light:" + params.id] || { output: false, brightness: 0 };
+      const b = params.brightness;
+      const apply = typeof b === "number" && !(opts.ignoreFraction && b !== Math.round(b));
+      statuses["light:" + params.id] = {
+        output: params.on,
+        brightness: apply ? b : cur.brightness,
+      };
+      return [null, 0, ""];
     }
     return [{}, 0, ""];
   }

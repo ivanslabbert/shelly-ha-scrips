@@ -153,6 +153,22 @@ To redo it:
 - the status endpoint
 - **≤ 4 RPC calls in flight** (Shelly's limit is 5)
 
+## Incident: fractional brightness ignored (2026-11-15)
+
+After the dimmer's update to firmware 2.0.3, `Light.Set` **silently ignores fractional brightness**.
+The call returns success, but the brightness doesn't change. Firmware 1.3.3 accepted fractions.
+- The light stayed at its last whole-number brightness (80, full power).
+- Geyser 1 heated at full power from about 04:00 to 06:07 while the controller asked for about 10 %.
+- The tank estimate missed about 4 kWh, so the real tank probably reached about 75–79 °C.
+
+**Fixes:**
+- `out.wholeSteps: true` rounds every brightness.
+- `checkLight()` reads the light back each tick. A mismatch triggers a resend, and if it lasts 60 s
+  it raises the `light` fault.
+
+The estimate was corrected to 78 °C by hand, so the 65 °C maximum holds heating off until the tank
+cools.
+
 ## Power-cut test (2026-11-14)
 
 The breaker for .21, .23 and .24 was switched off. When power returned, all three were back online

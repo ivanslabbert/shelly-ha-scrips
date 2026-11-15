@@ -137,7 +137,7 @@ let CONFIG = {
     onPct: 3,         // light turns on at demand >= onPct ...
     offPct: 1,        // ... and off below offPct (hysteresis at the cut-off)
     minStep: 0.5,     // brightness change needed to send a new Light.Set
-    wholeSteps: false, // true if Light.Set only accepts integer brightness
+    wholeSteps: true,  // fw 2.0.3 silently IGNORES fractional brightness: round
     transitionS: 0.5,
     toggleAfterS: 120, // light self-drops if not re-asserted (dead script)
     reassertMs: 30000,
@@ -231,6 +231,7 @@ let state = {
   lightInFlight: false,
   lightReqMs: 0,
   lightErr: false,
+  lightBad: false,   // light's actual state differs from what was sent
 
   // misc local channel (KVS + virtual components)
   miscInFlight: false,
@@ -671,6 +672,21 @@ function writeOutput() {
   Shelly.call("Light.Set", params, onLightSet);
 }
 
+// Read the light back: a command can be accepted but not applied (fw 2.0.3
+// ignores fractional brightness). Mismatch -> resend; persisting -> "light" fault.
+function checkLight() {
+  let st = Shelly.getComponentStatus("light:" + CONFIG.out.lightId);
+  if (!st || state.lightInFlight || state.lastB < 0 ||
+      state.nowMs - state.lightSentMs < 4000) return;
+  let bad = (st.output !== state.lastOn) ||
+    (state.lastOn && typeof st.brightness === "number" &&
+     Math.abs(st.brightness - state.lastB) > 1.5);
+  if (bad && !state.lightBad) log("light mismatch: is " + st.output + "/" + st.brightness +
+    ", sent " + state.lastOn + "/" + state.lastB);
+  state.lightBad = bad;
+  if (bad) state.lastB = -1; // resend next tick
+}
+
 function onLightSet(res, ec, em) {
   state.lightInFlight = false;
   state.lightErr = (ec !== 0);
@@ -724,7 +740,7 @@ function updateFaults() {
   if (raw("clock", !state.timeFresh)) list = list + ",clock";
   if (raw("g2", CONFIG.g2.enabled && state.g2Fails >= 2)) list = list + ",g2";
   if (raw("flat", state.flatFails >= 2)) list = list + ",flat";
-  if (raw("light", state.lightErr)) list = list + ",light";
+  if (raw("light", state.lightErr || state.lightBad)) list = list + ",light";
   if (raw("kvs", state.kvsErr)) list = list + ",kvs";
   if (raw("overtemp", state.tEst >= CONFIG.temp.maxC + CONFIG.temp.overC)) list = list + ",overtemp";
   state.faultText = list.length > 0 ? list.slice(1) : "OK";
@@ -932,6 +948,7 @@ function step() {
   updatePast();
   control(dt);
   updateG2(dt);
+  checkLight();
   writeOutput();
   updateFaults();
 

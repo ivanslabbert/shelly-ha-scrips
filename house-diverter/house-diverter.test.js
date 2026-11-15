@@ -519,6 +519,7 @@ test("light hysteresis at the cut-off", function () {
 test("output goes through the curve; small changes are suppressed until re-assert", function () {
   const h = fresh();
   h.CONFIG.out.curve = [[0, 30], [100, 80]];
+  h.CONFIG.out.wholeSteps = false;
   h.state.u = 50;
   h.writeOutput();
   assert.equal(h.lastCall("Light.Set").brightness, 55);
@@ -531,10 +532,10 @@ test("output goes through the curve; small changes are suppressed until re-asser
   assert.equal(h.callsOf("Light.Set").length, n + 1);
 });
 
-test("wholeSteps rounds brightness", function () {
+test("wholeSteps (default) rounds brightness", function () {
   const h = fresh();
   h.CONFIG.out.curve = [[0, 30], [100, 80]];
-  h.CONFIG.out.wholeSteps = true;
+  assert.equal(h.CONFIG.out.wholeSteps, true);
   h.state.u = 51;
   h.writeOutput();
   assert.equal(h.lastCall("Light.Set").brightness, 56);
@@ -820,4 +821,33 @@ test("minimum temperature is kept until 21:59 and released at 22:00", function (
   h.state.tEst = 54;
   h.run(1);
   assert.equal(h.state.uTemp, 0);
+});
+
+test("a command the light silently ignores is detected, resent, and faulted", function () {
+  const h = fresh("12:00", { ignoreFraction: true });
+  h.CONFIG.out.wholeSteps = false; // reproduce the 2026-11-15 failure
+  h.state.tEst = 56.8; // uTemp ~10 % -> fractional brightness
+  h.setPipe(30);
+  h.setGrid(300);
+  h.CONFIG.tank.litres = 1e9; // hold the estimate still
+  h.CONFIG.tank.lossCPerHour = 0;
+  h.setStatus("light:0", { output: true, brightness: 80 }); // stuck at full
+  h.run(40);
+  assert.equal(h.state.lightBad, true);
+  assert.ok(h.state.faultText.indexOf("light") !== -1, h.state.faultText);
+});
+
+test("with wholeSteps the light follows the command (no mismatch)", function () {
+  const h = fresh("12:00", { ignoreFraction: true });
+  h.state.tEst = 56.8;
+  h.setPipe(30);
+  h.setGrid(300);
+  h.CONFIG.tank.litres = 1e9;
+  h.CONFIG.tank.lossCPerHour = 0;
+  h.setStatus("light:0", { output: true, brightness: 80 });
+  h.run(40);
+  assert.equal(h.state.lightBad, false);
+  assert.equal(h.state.faultText, "OK");
+  const b = h.lastCall("Light.Set").brightness;
+  assert.equal(b, Math.round(b));
 });
