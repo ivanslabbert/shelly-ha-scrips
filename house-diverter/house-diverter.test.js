@@ -14,6 +14,7 @@ function fresh(time, opts) {
   h.setHttp(h.CONFIG.flat.url, 200, JSON.stringify({ id: 1, running: true }));
   h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: false, force: false }));
   h.CONFIG.tank.uaWK = 2; // the numbers below use a nominal 2 W/K
+  h.CONFIG.tank.sensorIsTank = false; // most tests drive the model estimate
   return h;
 }
 
@@ -697,6 +698,7 @@ test("G1 guarantee stands down when the pipe itself reads hot", function () {
 test("after a power cut, no heat burst while waiting up to 60 s for the clock", function () {
   const h = load({ kvs: { hdiv: JSON.stringify({ d: 5, t: 64, ts: T0 - 1800, e: 3, g: 0 }) } });
   h.CONFIG.debug = false;
+  h.CONFIG.tank.sensorIsTank = false;
   h.setPipe(61);
   h.run(3); // no clock yet; stored estimate pending re-age
   assert.equal(h.state.uTemp, 0, "temperature demand waits for the clock");
@@ -954,4 +956,56 @@ test("UA learning ignores corrections less than 2 h apart and is clamped", funct
   h.state.lossInt = 1e5;
   h.adaptUa(20, 60);
   assert.equal(h.state.ua, h.CONFIG.tank.adapt.minUa);
+});
+
+// ===========================================================================
+//  Sensor on the tank outlet fitting = tank temperature (default)
+// ===========================================================================
+
+test("default: the estimate is the sensor reading, whatever the model thinks", function () {
+  const h = load();
+  h.CONFIG.debug = false;
+  h.setSys("19:15", T0, 0);
+  h.setGrid(0);
+  h.state.tEst = 60; // stale model value
+  h.setPipe(28.1);
+  h.run(2);
+  assert.equal(h.state.tEst, 28.1);
+  assert.equal(h.state.uTemp, 100, "cold tank at 19:15 -> full heat");
+  assert.equal(h.state.u, 100);
+});
+
+test("sensor offset is applied", function () {
+  const h = load();
+  h.CONFIG.debug = false;
+  h.CONFIG.tank.sensorOffsetC = 1.5;
+  h.setPipe(50);
+  h.run(1);
+  assert.equal(h.state.tEst, 51.5);
+});
+
+test("sensor missing: the model carries on from the last reading, and resyncs", function () {
+  const h = load();
+  h.CONFIG.debug = false;
+  h.setSys("12:00", T0, 0);
+  h.setGrid(0);
+  h.setPipe(50);
+  h.run(2);
+  h.setPipe(null);
+  h.run(30); // 60 s heating at 100 % on the model
+  assert.ok(h.state.tEst > 50 && h.state.tEst < 52, "model bridge: " + h.state.tEst);
+  h.setPipe(45);
+  h.run(1);
+  assert.equal(h.state.tEst, 45);
+});
+
+test("max limit and pasteurisation act on the sensor", function () {
+  const h = load();
+  h.CONFIG.debug = false;
+  h.setSys("14:00", T0, 0);
+  h.setDiv(5);
+  h.setPipe(65.2);
+  h.run(2);
+  assert.equal(h.state.src, "hot");
+  assert.equal(h.state.pastTs, T0, "a real 60 °C+ reading resets the pasteurisation timer");
 });

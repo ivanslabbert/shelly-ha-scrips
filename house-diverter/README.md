@@ -65,10 +65,20 @@ The point where demand reaches 0 sits just above the setpoint (`SP + bandC × u0
 at the setpoint because the output there exactly matches the loss. At 10:00 the jump from 50 to
 55 °C takes about 28 min at full power, usually covered by solar.
 
-### Tank estimate (outlet-pipe sensor)
+### Tank temperature (sensor on the outlet fitting)
 
-The pipe only shows tank temperature while hot water flows, so the script tracks an **estimate**
-(`tEst`):
+The DS18B20 is bound with copper wire and thermal paste to the **brass outlet fitting screwed into
+the tank**, and insulated, so it reads the tank-top temperature directly. With
+`tank.sensorIsTank: true` (the default since 2026-11-16), `tEst` **is** the sensor reading plus
+`sensorOffsetC` (0). All control acts on it: temperature demand, the 65 °C limit, pasteurisation, and
+the store threshold on .24.
+
+**Why the change (2026-11-16):** the model had counted 6.1 kWh into geyser 1 that day and showed
+59.9 °C, while the sensor read 28 °C and the water was cold. The leaking tank loses heat far faster
+than any static UA can describe, so a model can't track it.
+
+The model below now only **bridges a missing sensor**: it carries on from the last reading and
+resyncs when the sensor returns. It drives everything only if `sensorIsTank` is false:
 
 - **Heat in:** `u × g1Kw` (1.88 kW, measured; 1.87 kW again via the .25 contactor on 2026-11-15) over a
   150 L tank, counted **only while geyser 1's contactor is closed**.

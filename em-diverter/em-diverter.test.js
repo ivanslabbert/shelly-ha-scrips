@@ -129,6 +129,7 @@ function closedLoop(houseOpts) {
   const em = fresh();
   const hd = house.load(houseOpts);
   hd.CONFIG.debug = false;
+  hd.CONFIG.tank.sensorIsTank = false; // model-driven estimate (tEst set below)
   hd.setSys("12:00", 1794600000, 0);
   hd.setPipe(30);
   hd.state.tEst = 60; // hot: temperature controller idle, diversion only

@@ -84,6 +84,12 @@ let CONFIG = {
 
   // ---- Tank estimate (outlet-pipe sensor) ------------------------------------
   tank: {
+    // The DS18B20 is clamped (copper wire, thermal paste, insulated) to the
+    // brass outlet fitting screwed into the tank, so it reads the tank-top
+    // temperature directly: control on it. The model below only bridges a
+    // missing sensor (and is used for everything when sensorIsTank is false).
+    sensorIsTank: true,
+    sensorOffsetC: 0,  // tank top = sensor + offset
     litres: 150,
     // Static loss coefficient W/K: start value, then learnt from draw corrections
     // (persisted). 2026-11-15: geyser 1 has an internal leak (wet insulation),
@@ -411,6 +417,12 @@ function readPipe() {
 // interval (state.u), standby loss, and outlet-pipe corrections.
 function updateTank(dt) {
   let k = CONFIG.tank;
+  if (k.sensorIsTank && state.tPipe !== null) {
+    state.tEst = state.tPipe + k.sensorOffsetC;
+    state.inDraw = false;
+    state.pipeRef = null;
+    return;
+  }
   let est = state.tEst;
   if (est === null) est = bootEst();
   if (state.g1On) est += (state.u / 100) * CONFIG.g1Kw * dt / (k.litres * 4.186);
