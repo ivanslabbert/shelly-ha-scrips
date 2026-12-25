@@ -104,9 +104,17 @@ relay and for `force`.
 | `kvs` | KVS write failing (retried every minute) |
 | `g2past` | geyser 2 didn't reach 60 °C during pasteurisation |
 
-**Recommended hardware backstop:** wire each contactor's coil through an auxiliary NC contact of the
-other contactor (an electrical interlock). Then both can never be closed together, even if .25
-reboots with geyser 2 on (its power-on default is ON) or someone switches it in the app.
+**No hardware interlock:** the contactors have no auxiliary contacts, so the software interlock above
+is the only protection against both being closed together. The dimmer's 18 A current cap is the
+backstop.
+
+The remaining gap is .25 rebooting while geyser 2 heats (a firmware update or crash; its power-on
+default is ON). Both can then be connected for up to about 10 s, until .24 sees the stale or ON
+reading and opens geyser 2. A whole-house power cut is not a risk: geyser 2's relay powers up off.
+
+**Plumbing:** geyser 2 feeds geyser 1 (series), so geyser 2 is a pre-heater. Its 68 °C maximum
+doesn't reach the taps directly, but its weekly pasteurisation matters: a pre-heat tank sits in the
+legionella growth range.
 
 Deploy: `node tools/deploy.js 192.168.1.24 g2-controller/g2-controller.js g2-controller`.
 Tests: [g2-controller.test.js](g2-controller.test.js). Every changeover is checked for overlap and
