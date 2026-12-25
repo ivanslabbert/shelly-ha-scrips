@@ -389,7 +389,7 @@ function adaptUa(est0, peak) {
 // Grid top-up (uTemp / guarantees) is not surplus. (While uTemp leads, uDiv is
 // tracking u, so it must not be read as diversion power.)
 function estimateDivKw() {
-  if (state.src !== "divert") return 0;
+  if (state.src !== "divert" || !state.outOn) return 0; // off below the floor: nothing diverted
   return state.u / 100 * connectedKw();
 }
 
@@ -752,9 +752,15 @@ function onLightSet(res, ec, em) {
 
 // ---- Diversion command from the EM ------------------------------------------------
 
-// kW actually applied over the last tick (0 while the light is off).
+// kW applied over the last tick, as reported to the EM for its anti-windup.
+// While the output waits below the switch-on threshold (onPct, the regulator's
+// floor) the demand itself is reported, not 0: a 0 reads as "dimmer limiting"
+// and holds the EM's integral down, so a surplus under ~300 W never reached the
+// threshold and was exported. Now the EM integrates up to it; at marginal
+// surplus the output cycles between off and the floor, using the surplus on
+// average.
 function appliedKw() {
-  return state.outOn ? state.u / 100 * connectedKw() : 0;
+  return state.u / 100 * connectedKw();
 }
 
 // GET /script/<id>/div?kw=<kW>  ->  {applied, max}

@@ -74,6 +74,15 @@ and R is 18 Ω per element (`amps.*`).
 - **Output:** `u` goes through the calibrated `out.curve`, then to `Light.Set` brightness. This corrects
   for the regulator's non-linear response, its cut-off above 0 V, and saturation below 10 V. There's
   on/off hysteresis at the cut-off (on at 3 %, off below 1 %).
+- **Below the floor:** 3 % (about 100 W of a 3.2 kW element) is the smallest output the regulator
+  can deliver. While the output waits below it, the dimmer reports the requested kW as applied, not
+  0, so the EM's integral can build up to the switch-on point.
+  - Before 2026-12-25 it reported 0. The EM read that as limiting and held its integral down, so the
+    output only switched on with about 250–350 W of export. Anything less was exported, and the
+    output jumped between 0 and 28 %.
+  - Now, at marginal surplus, the output cycles between off and the floor, using the surplus on
+    average.
+  - While the output is off, the published diversion (`kw`, read by the flat) is 0.
 
 ### Controller range from the static loss
 

@@ -231,6 +231,20 @@ function settled(L, n) {
   return { mean: mean, dev: dev };
 }
 
+// Surplus below the regulator's floor (~3 % = 0.1 kW of a 3.2 kW element): the
+// output must still reach the switch-on threshold and use the surplus on
+// average (cycling between off and the floor), not leave it exported.
+for (const kw of [0.06, 0.15, 0.25]) {
+  test("small surplus " + kw + " kW (below the regulator floor): used on average, not exported", function () {
+    const L = loadLoop(false, 0.4 + kw);
+    L.step(600); // 20 min
+    const g = L.plant.grid.slice(-300);
+    const mean = g.reduce((a, b) => a + b, 0) / g.length;
+    assert.ok(mean > -0.4 * kw, "mean grid " + mean.toFixed(3) + " kW with " + kw + " kW surplus");
+    assert.ok(mean < 0.05, "no net import: " + mean.toFixed(3) + " kW");
+  });
+}
+
 for (const both of [false, true]) {
   const label = both ? "6.4 kW (both, capped)" : "3.2 kW (one element)";
 
