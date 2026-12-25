@@ -15,6 +15,10 @@ function fresh(time, opts) {
   h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: false, force: false }));
   h.CONFIG.tank.uaWK = 2; // the numbers below use a nominal 2 W/K
   h.CONFIG.tank.sensorIsTank = false; // most tests drive the model estimate
+  h.CONFIG.g1Kw = 1.88; // the numbers below were written for the old 2 kW elements
+  h.CONFIG.g2Kw = 1.88;
+  h.setStatus("temperature:101", { id: 101, tC: 30 }); // geyser 2 sensor present
+  h.state.g2Ms = 0; // geyser 2 relay "just read" (off): no boot current cap
   return h;
 }
 
@@ -497,13 +501,17 @@ test("everything recovers after a long outage of every remote device", function 
   h.run(200);
   assert.equal(h.state.divFresh, true);
   assert.equal(h.state.g2On, true);
-  near(h.state.u, 3.0 / 3.76 * 100, 0.01, "3 kW wanted over both geysers");
+  // both connected (never done by .24): the 18 A cap limits the output
+  near(h.state.u, h.state.cap, 0.01, "capped while both are connected");
+  assert.ok(h.state.cap < 45 && h.state.cap > 35, "cap " + h.state.cap);
   assert.equal(h.state.faultText, "OK");
 });
 test("cold boot with no clock, grid, or sensor still heats geyser 1", function () {
   const h = load();
   h.CONFIG.debug = false;
   h.run(20);
+  assert.ok(h.state.u > 35 && h.state.u < 45, "geyser 2 unknown: capped for 18 A, " + h.state.u);
+  h.run(60); // > 150 s: geyser 2's relay has certainly dropped
   assert.equal(h.state.u, 100);
   assert.equal(h.lastCall("Light.Set").on, true);
 });
@@ -967,6 +975,8 @@ test("default: the estimate is the sensor reading, whatever the model thinks", f
   h.CONFIG.debug = false;
   h.setSys("19:15", T0, 0);
   h.setGrid(0);
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: false, force: false }));
+  h.state.g2Ms = 0;
   h.state.tEst = 60; // stale model value
   h.setPipe(28.1);
   h.run(2);
@@ -1008,4 +1018,97 @@ test("max limit and pasteurisation act on the sensor", function () {
   h.run(2);
   assert.equal(h.state.src, "hot");
   assert.equal(h.state.pastTs, T0, "a real 60 °C+ reading resets the pasteurisation timer");
+});
+
+// ===========================================================================
+//  18 A circuit limit, geyser 2 sensor (2026-12-25: 3 kW elements)
+// ===========================================================================
+
+function amps(h, u) {
+  const a = h.CONFIG.amps;
+  const v = h.state.volts === null ? a.vDefault : h.state.volts;
+  const g = (h.state.g1On ? 1 / a.g1Ohm : 0) + (h.state.g2On ? 1 / a.g2Ohm : 0);
+  return Math.sqrt(u / 100) * v * g;
+}
+
+function fresh3kw(time) {
+  const h = fresh(time || "12:00");
+  h.CONFIG.g1Kw = 3.2;
+  h.CONFIG.g2Kw = 3.2;
+  return h;
+}
+
+test("one 3 kW element at full is under 18 A: no cap, even at 253 V", function () {
+  const h = fresh3kw();
+  h.state.tEst = 40; // cold: temp leads at 100 %
+  h.setPipe(40);
+  h.run(6);
+  assert.equal(h.state.cap, 100);
+  assert.equal(h.state.u, 100);
+  assert.ok(amps(h, 100) < 18, amps(h, 100) + " A");
+});
+
+test("both connected: output capped so the current stays <= 18 A", function () {
+  const h = fresh3kw();
+  hot(h);
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: true, force: false }));
+  h.setDiv(6);
+  h.run(6);
+  assert.equal(h.state.g1On, true);
+  assert.equal(h.state.g2On, true);
+  assert.ok(h.state.u <= h.state.cap + 1e-9);
+  assert.ok(amps(h, h.state.u) <= 18.0001, amps(h, h.state.u) + " A");
+  assert.ok(h.state.cap > 35 && h.state.cap < 45, "cap " + h.state.cap);
+});
+
+test("cap follows the measured supply voltage (+2 % margin)", function () {
+  const h = fresh3kw();
+  h.state.g2On = true;
+  h.state.g2Ms = h.state.nowMs;
+  h.state.volts = 230;
+  const c230 = h.capPct();
+  h.state.volts = 250;
+  const c250 = h.capPct();
+  assert.ok(c250 < c230);
+  near(c230, 100 * Math.pow(18 / (230 * 1.02 * 2 / 18), 2), 1e-6);
+});
+
+test("geyser 2 relay lost: counted as connected for 150 s, then off", function () {
+  const h = fresh3kw();
+  hot(h);
+  h.setDiv(4);
+  h.run(4);
+  assert.equal(h.state.cap, 100);
+  h.setHttpErr(h.CONFIG.g2.url);
+  h.run(10); // 20 s: stale
+  assert.ok(h.state.cap < 45, "unknown -> capped: " + h.state.cap);
+  h.run(70); // > 150 s since the last reading
+  assert.equal(h.state.cap, 100);
+});
+
+test("geyser 2 sensor: in the status, sensor2 fault when missing", function () {
+  const h = fresh3kw();
+  h.setStatus("temperature:101", { id: 101, tC: 47.5 });
+  h.run(2);
+  assert.equal(h.statusObj().tG2, 47.5);
+  h.setStatus("temperature:101", null);
+  h.run(35);
+  assert.equal(h.statusObj().tG2, null);
+  assert.ok(h.state.faultText.indexOf("sensor2") !== -1, h.state.faultText);
+});
+
+test("backstop: no heat into geyser 2 alone at its maximum", function () {
+  const h = fresh3kw("14:00");
+  hot(h);
+  h.setHttp(h.CONFIG.g1.url, 200, JSON.stringify({ id: 0, output: false }));
+  h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: true, force: true }));
+  h.setStatus("temperature:101", { id: 101, tC: 64 });
+  h.setDiv(0);
+  h.run(4);
+  assert.equal(h.state.src, "g2past");
+  assert.equal(h.state.u, 100);
+  h.setStatus("temperature:101", { id: 101, tC: 65.1 });
+  h.run(1);
+  assert.equal(h.state.u, 0);
+  assert.equal(h.state.src, "hot");
 });

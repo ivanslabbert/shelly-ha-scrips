@@ -20,7 +20,9 @@ regulator.
 | | |
 |---|---|
 | Controller | Dimmer 0/1-10V PM Gen3 (.23). `light:0` 0-10 V → regulator. The dimmer's relay is **not** in the power path (the load is too big). |
-| Sensor | DS18B20 on the add-on, `temperature:100`, on geyser 1's **hot outlet pipe** |
+| Sensors | Two DS18B20s on the add-on, each clamped to a tank's brass outlet fitting: `temperature:100` geyser 1, `temperature:101` geyser 2 |
+| Elements | New geysers 2026-12-25, **3 kW each** (~18 Ω): measured 3.2 kW (geyser 1) and 3.15 kW (geyser 2) at ~240 V |
+| Circuit | The regulator is on a **20 A circuit: never above 18 A** (see the current limit below) |
 | Diversion | The PI runs on the EM Gen3 (.21, [em-diverter](../em-diverter/)). Every 2 s it calls `GET /script/1/div?kw=<kW>`, and gets back `{applied, max}` for its anti-windup. |
 | Geyser 1 | Contactor on a 1 Mini Gen3 (.25, no script), read over HTTP (switched by .24) |
 | Geyser 2 | Contactor on a 1 Mini Gen3 (.24, the staging controller), read from its status endpoint |
@@ -32,14 +34,36 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 
 | Demand | Meaning |
 |---|---|
-| `uDiv` | Wanted diversion kW from the EM, as a % of connected element kW (1.88 or 3.76). 0 if the EM has been silent for 10 s. |
+| `uDiv` | Wanted diversion kW from the EM, as a % of connected element kW (3.2, 3.15, or 6.35 with both). 0 if the EM has been silent for 10 s. |
 | `uTemp` | P controller with loss feed-forward around the scheduled setpoint (`temp.sched`): `u = u0(SP) + (SP − T)/bandC × 100`. Here `u0` is the static loss at SP as a % of `g1Kw`, so at the setpoint the output exactly balances the loss and the tank **settles at the setpoint**. Only within the grid-heating window; with an unknown clock it uses the highest setpoint. |
 | G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads at or above the current setpoint**. The pipe can only read below the tank, so a hot reading is proof enough. |
 | Pasteurise | 100 % between 13:00 and 22:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
-| **Hard maximum** | At an estimate of `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, the G1 top-up and pasteurisation. Heating resumes below 63 °C. Geyser 2 can't heat while this is active, because it shares the regulator, so surplus is exported. |
+| **Hard maximum** | With geyser 1 connected and at `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, the G1 top-up and pasteurisation. Heating resumes below 63 °C. .24 then moves the solar to geyser 2. Geyser 2 alone at `g2.maxC` (65 °C) also forces 0 % (a backstop for .24). |
+| **Current cap** (last) | `u` never exceeds the level at which the elements that **may** be connected draw 18 A. |
 
-- `u` is a percentage of the **connected** element power (2 kW, or 4 kW with geyser 2 in). That keeps
-  the PI's gain the same whichever geysers are connected.
+- `u` is a percentage of the **connected** element power. That keeps the PI's gain the same whichever
+  geysers are connected (closed-loop tests at 3.2 kW and 6.35 kW: settles in about 1 min, grid ripple
+  ±50 W with one element, ±110 W with both).
+
+### Current limit (20 A circuit, never above 18 A)
+
+For resistive elements the regulator current is `I = √(u/100) × V × Σ(1/R)`. `u` is linearised in
+power by the curve. `V` is the dimmer's own supply-voltage reading + 2 % (253 V if it can't read it),
+and R is 18 Ω per element (`amps.*`).
+
+| Connected | Full-output current at 245 V | Cap |
+|---|---|---|
+| One 3 kW element | 13.9 A | none (100 %) |
+| Both | 27.8 A | about 41 % (≈ 2.6 kW in total) |
+
+- **Geyser 2's relay unknown:** counted as connected during the first 150 s after boot, and for 150 s
+  after the last good reading. Its ON self-expires after 120 s.
+- **Geyser 1 unknown:** counted as connected, as always.
+- **What the EM is told:** the deliverable maximum (`connected kW × cap`), so its PI can't wind up
+  against the cap.
+
+.24 never connects both: within 18 A both together absorb less (2.6 kW) than one element alone
+(3.2 kW). The cap is the backstop if both are ever on, for example switched in the app.
 - **Why a selector:** when exporting, diversion wins and pulls export to zero. When the tank is cold and
   there's no surplus, the temperature band wins and imports. There are no mode switches, and the handover
   is smooth.
@@ -54,12 +78,8 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 
 | Setpoint | Static loss (20 °C ambient) | `u0` (of 1.88 kW) | 100 % at or below | 0 % at |
 |---|---|---|---|---|
-| 50 °C, UA 2.0 W/K (healthy tank) | 60 W, 1.4 kWh/day | 3.2 % | 48.06 °C | 50.06 °C |
-| 55 °C, UA 2.0 W/K | 70 W, 1.7 kWh/day | 3.7 % | 53.07 °C | 55.07 °C |
-| 50 °C, UA 6.0 W/K (leaky, start value 2026-11-15) | 180 W, 4.3 kWh/day | 9.6 % | 48.2 °C | 50.2 °C |
-| 55 °C, UA 6.0 W/K | 210 W, 5.0 kWh/day | 11.2 % | 53.2 °C | 55.2 °C |
-
-UA is learnt (below), so the feed-forward follows the real loss.
+| 50 °C, UA 2.0 W/K (new tank, 2026-12-25) | 60 W, 1.4 kWh/day | 1.9 % (of 3.2 kW) | 48.0 °C | 50.04 °C |
+| 55 °C, UA 2.0 W/K | 70 W, 1.7 kWh/day | 2.2 % | 53.0 °C | 55.04 °C |
 
 The point where demand reaches 0 sits just above the setpoint (`SP + bandC × u0`). The tank settles
 at the setpoint because the output there exactly matches the loss. At 10:00 the jump from 50 to
@@ -111,7 +131,10 @@ polls one contactor per tick, so each is read every 4 s:
 
 - `g1.url`: .25 `Switch.GetStatus`. Unknown for 15 s → **assumed connected** (that contactor's
   power-on default); `g1` fault after 3 failures.
-- `g2.url`: .24 `/script/1/status` `{output, force}`. Unknown for 15 s → assumed off; `g2` fault.
+- `g2.url`: .24 `/script/1/status` `{output, force}`. Unknown for 15 s → assumed off for the power
+  calculation, but **connected for the current cap** (see above); `g2` fault.
+- Geyser 2's tank temperature (`temperature:101`) is published as `tG2`. If it's missing, the
+  `sensor2` fault is raised and .24 doesn't use geyser 2.
 
 With geyser 1 disconnected:
 - Only diversion drives the output, so the regulator feeds geyser 2 alone.
@@ -127,7 +150,7 @@ With nothing connected, diversion is 0 and the EM is told `max: 0`.
 | Component | Shows |
 |---|---|
 | `boolean:200` House diverter fault | OK / FAULT |
-| `text:200` House diverter faults | `OK`, or codes: `em` (no diversion command from the EM for 60 s), `sensor` (DS18B20 missing), `clock` (no NTP), `g1` / `g2` (contactor status not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
+| `text:200` House diverter faults | `OK`, or codes: `em` (no diversion command from the EM for 60 s), `sensor` (geyser 1 DS18B20 missing), `sensor2` (geyser 2 DS18B20 missing), `clock` (no NTP), `g1` / `g2` (contactor status not answering), `flat` (flat controller script not running), `light` (Light.Set failing), `kvs` (persistence failing), `overtemp` (estimate ≥ maxC + 3 °C) |
 | `enum:200` House heating mode | idle / divert / temp / g1guar / past / hot |
 | `number:200` Geyser 1 est. temp | °C |
 | `number:201` Regulator demand | % |

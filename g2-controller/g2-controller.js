@@ -1,29 +1,33 @@
 // g2-controller — house geyser staging, on geyser 2's Shelly 1 Mini Gen3 (.24).
 //
-// Both house geysers share the phase-angle regulator driven by the
-// house-diverter (0-10V dimmer, .23). This script decides which of them are
-// connected, from the dimmer's status endpoint and the EM's grid reading:
-//   geyser 2: the local relay (contactor, normally open; ON carries toggle_after
-//             so it drops if this script dies)
-//   geyser 1: its own Shelly (.25, no script) over HTTP. Normally-open contactor,
-//             so its power-on default is ON; every OFF carries toggle_after, so
-//             geyser 1 reconnects by itself if this script or the network dies.
+// Both house geysers (3 kW each, 2026-12-25) share the phase-angle regulator
+// driven by the house-diverter (0-10V dimmer, .23). The regulator is on a 20 A
+// circuit and must NEVER carry more than 18 A: one element is ~13-14 A, both
+// ~27 A. So exactly ONE geyser is connected at a time, switched
+// break-before-make:
+//   geyser 2: the local relay (contactor, normally open). Every ON carries
+//             toggle_after 120 s and is re-asserted every 30 s.
+//   geyser 1: its own Shelly (.25, no script) over HTTP. Normally-open
+//             contactor, power-on default ON. Every OFF carries toggle_after
+//             300 s and is re-asserted every 60 s.
+//   If this script dies, geyser 2 drops (<= 120 s) well before geyser 1
+//   returns (>= 240 s after the last re-assert).
+//   Geyser 2 closes only after .25 has been READ BACK open, after the OFF was
+//   acknowledged; it stays closed only while that keeps being confirmed. Geyser
+//   1 is commanded on only once the geyser 2 relay reads open.
 //
-// Modes:
-//   norm   geyser 1 connected. Geyser 2 joins while diversion is saturated and
-//          geyser 1 is at/above its setpoint (the original rule).
-//   store  geyser 1 OFF, geyser 2 alone takes the solar: entered while diversion
-//          leads and geyser 1 is at/above store.aboveC (or at its max limit).
-//          Left when geyser 1 needs heat, drops below aboveC - hystC, the sun
-//          goes, or geyser 2 saturates (probe below).
-//   past   weekly grid pasteurisation of geyser 2 (no sensor): geyser 1 OFF,
-//          geyser 2 forced to 100 % by the dimmer until its thermostat cuts out.
-// Probe: geyser 2 is opened for a few seconds and the grid step measured. A drop
-// of ~g2Kw means it was drawing (in store: surplus exceeds geyser 2 -> both
-// connected); no change means its thermostat has cut out (geyser 2 full, which
-// also counts as pasteurised: thermostat set to 65 °C).
+// Which one (from the dimmer status, incl. both tank sensors):
+//   norm   geyser 1 (default and every fallback).
+//   store  geyser 2 takes the solar: diversion has led for 60 s, geyser 1 is
+//          at/above store.aboveC (or at its max with surplus) and geyser 2 is
+//          below its maximum. Back to geyser 1 when geyser 1 needs heat or drops
+//          below aboveC - hystC, geyser 2 reaches its maximum, or the sun goes.
+//   past   weekly grid pasteurisation of geyser 2: if its sensor has not read
+//          >= past.targetC for past.everyDays, 13:00-22:00, the dimmer forces
+//          100 % into geyser 2 until it does. Geyser 1 first when it needs heat.
+// Geyser 2 is only used while the dimmer reports its sensor (tG2).
 //
-// Faults: boolean:200 / text:200 (house, em, g1, kvs, g2past).
+// Faults: boolean:200 / text:200 (house, g1, kvs, g2past).
 //
 // Engine: Shelly mJS (ES5.1 subset). `let` only, no arrow functions, no classes,
 // no closures over locals, NO HOISTING (functions before the final start()).
@@ -32,61 +36,49 @@
 //  VARIABLE SECTION — edit everything in here.
 // ===========================================================================
 let CONFIG = {
-  enabled: false, // true once geyser 2 is confirmed filled (element must never run dry)
+  enabled: true, // staging on/off; false = geyser 1 only
   switchId: 0,
-  g2Kw: 1.88,
 
   house: {
     url: "http://192.168.1.23/script/1/status",
     timeoutS: 3,
-    staleMs: 15000, // older status -> geyser 1 on, geyser 2 off
-  },
-  em: {
-    url: "http://192.168.1.21/rpc/EM1.GetStatus?id=0",
-    staleMs: 20000,
+    staleMs: 15000, // older status -> geyser 1
   },
   g1: {
-    enabled: true,
-    url: "http://192.168.1.25/rpc/Switch.Set?id=0",
+    enabled: true, // must stay true: geyser 2 never closes without confirming geyser 1 open
+    setUrl: "http://192.168.1.25/rpc/Switch.Set?id=0",
+    getUrl: "http://192.168.1.25/rpc/Switch.GetStatus?id=0",
     timeoutS: 3,
-    minOnMs: 300000, // reconnected geyser 1 stays on at least this long
+    offToggleS: 300,  // every OFF self-expires (geyser 1 back on)
+    reassertMs: 60000,
+    minOnMs: 300000,  // reconnected geyser 1 stays on at least this long
+    readOkMs: 10000,  // geyser 1 "open" reading must be this fresh to keep geyser 2 on
+    ackOkMs: 120000,  // ... and an OFF acknowledged within this (>= 180 s of OFF left)
   },
-
-  // norm: geyser 2 alongside geyser 1
-  onPct: 95,        // demand >= this for onMs (diversion leading) -> connect
-  onMs: 60000,
-  offPct: 30,       // demand <= this for offMs -> disconnect
-  offMs: 60000,
-  minOffMs: 300000, // geyser 2 stays off at least this long before re-closing
-  hystC: 2,         // geyser 1 this far below its setpoint -> geyser 2 off
-
+  g2: {
+    maxC: 65,         // geyser 2 full (no tempering valve yet)
+    hystC: 3,         // re-enter only below maxC - hystC
+    toggleS: 120,     // every ON self-expires
+    reassertMs: 30000,
+    minOffMs: 300000, // stays off at least this long before re-closing
+    closeWaitMs: 30000, // geyser 2 not closed this long after asking -> back to geyser 1 ...
+    blockMs: 600000,    // ... and no new attempt for this long
+  },
   store: {
     enabled: true,
-    aboveC: 58,      // geyser 1 at/above this -> solar goes to geyser 2 alone
+    aboveC: 58,      // geyser 1 at/above this -> solar goes to geyser 2
     hystC: 2,        // ... until geyser 1 drops below aboveC - hystC
     enterMs: 60000,  // diversion leading this long first
-    bothPct: 45,     // from both-connected: only once demand fits geyser 2 alone
-    idleMs: 300000,  // no diversion this long -> back to norm
-  },
-  probe: {
-    settleMs: 6000,       // after opening geyser 2, wait this long for a reading
-    drawFrac: 0.7,        // grid drop >= drawFrac * g2Kw -> geyser 2 was drawing
-    fullFrac: 0.33,       // grid drop <  fullFrac * g2Kw -> thermostat cut out
-    gapMs: 300000,        // minimum time between probes
-    fullHoldMs: 7200000,  // geyser 2 counted full this long after a full probe
+    idleMs: 300000,  // no diversion this long -> back to geyser 1
   },
   past: {
     enabled: true,
+    targetC: 60,
     everyDays: 7,
-    fromMin: 780,          // 13:00 (morning solar first)
-    untilMin: 1320,        // 22:00
-    maxMs: 18000000,       // 5 h a day at most, then g2past fault, retry tomorrow
-    probeEveryMs: 600000,  // probe for the thermostat cut-out every 10 min
-    minOnMs: 60000,        // geyser 2 on this long before a probe
+    fromMin: 780,    // 13:00 (morning solar first)
+    untilMin: 1320,  // 22:00
+    maxMs: 18000000, // 5 h a day at most, then g2past fault, retry tomorrow
   },
-
-  toggleAfterS: 300,
-  reassertMs: 60000,
 
   sampleMs: 4000,
   vc: { enabled: true, fault: 200, text: 200 },
@@ -102,23 +94,17 @@ let state = {
   ticks: 0,
   st: null,          // latest dimmer status
   stMs: -100000000,
-  grid: 0,           // EM act_power W (+import)
-  gridMs: -100000000,
   inFlight: false,
   reqMs: 0,
 
   mode: "norm",
   on: false,         // geyser 2 relay output (read locally)
-  onAtMs: -100000000,
   offAtMs: -100000000,
   sentMs: -100000000,
-  bypass: false,     // next geyser 2 close skips the min-off dwell (probe resume)
-  bothPending: false,
-  highMs: 0,
-  lowMs: 0,
-  halfMs: 0,
   divMs: 0,
   idleMs: 0,
+  waitMs: 0,         // asking for geyser 2 but not (yet) closed
+  blockUntilMs: -1,
 
   wantG1: true,
   g1OnAtMs: -100000000,
@@ -127,18 +113,17 @@ let state = {
   g1InFlight: false,
   g1ReqMs: 0,
   g1Fails: 0,
-
-  probe: false,
-  prWhy: "",
-  prT0: 0,
-  prP0: 0,
-  lastProbeMs: -100000000,
-  fullMs: -100000000,
+  g1OffSinceMs: -1,      // first acknowledged OFF of this off-period (-1 = none)
+  g1OffAckMs: -100000000, // last acknowledged OFF
+  g1Out: null,           // geyser 1 relay as last read from .25
+  g1ReadMs: -100000000,
+  g1ClashMs: -100000000, // geyser 1 last seen on while geyser 2 was on
 
   timeFresh: false,
   unixtime: 0,
   minOfDay: 0,
-  pastTs: 0,         // unixtime geyser 2 last reached its thermostat (persisted)
+  pastTs: 0,         // unixtime geyser 2 last read >= past.targetC (persisted)
+  pastSaved: 0,
   pastRunMs: 0,
   pastFail: false,
   kvsLoaded: false,
@@ -148,7 +133,7 @@ let state = {
   miscInFlight: false,
   miscReqMs: 0,
   pub: { fault: null, text: null },
-  since: { house: -1, em: -1, g1: -1, kvs: -1, g2past: -1 },
+  since: { house: -1, g1: -1, kvs: -1 },
   faultText: "OK",
 };
 
@@ -158,19 +143,6 @@ function log(msg) {
 
 function fresh() {
   return state.st !== null && state.nowMs - state.stMs <= CONFIG.house.staleMs;
-}
-
-function gridFresh() {
-  return state.nowMs - state.gridMs <= CONFIG.em.staleMs;
-}
-
-// A grid reading recent enough to be the "before" sample of a probe.
-function gridNow() {
-  return state.nowMs - state.gridMs <= 2 * CONFIG.sampleMs;
-}
-
-function full() {
-  return state.nowMs - state.fullMs < CONFIG.probe.fullHoldMs;
 }
 
 function inWindow(m, from, until) {
@@ -203,6 +175,39 @@ function readClock() {
   state.timeFresh = true;
 }
 
+// ---- Interlock ----------------------------------------------------------------
+
+// Geyser 1 confirmed open: read back open after an acknowledged OFF, recently.
+function g1Open(closing) {
+  let c = CONFIG.g1;
+  if (!c.enabled || state.wantG1 || state.g1Out !== false) return false;
+  if (state.nowMs - state.g1ReadMs > c.readOkMs) return false;
+  if (state.nowMs - state.g1OffAckMs > c.ackOkMs) return false;
+  // to CLOSE geyser 2, the open reading must come from a later tick than the
+  // first acknowledged OFF (the read may have been answered before the switch)
+  if (closing) return state.g1OffSinceMs >= 0 && state.g1ReadMs > state.g1OffSinceMs;
+  return true;
+}
+
+function g2CanClose() {
+  return state.on || state.nowMs - state.offAtMs >= CONFIG.g2.minOffMs;
+}
+
+function g1CanOpen() {
+  return !state.wantG1 || state.nowMs - state.g1OnAtMs >= CONFIG.g1.minOnMs;
+}
+
+// ---- Decision: which geyser ------------------------------------------------------
+
+function updateStreaks(dt) {
+  let ms = dt * 1000;
+  let s = fresh() ? state.st : null;
+  let u = (s && typeof s.u === "number") ? s.u : 0;
+  let div = s !== null && s.em === true && s.src === "divert";
+  state.divMs = (div && u > 0) ? state.divMs + ms : 0;
+  state.idleMs = div ? 0 : state.idleMs + ms;
+}
+
 function pastDue() {
   let c = CONFIG.past;
   if (!c.enabled || !state.timeFresh || !state.kvsLoaded) return false;
@@ -214,168 +219,86 @@ function pastDue() {
     inWindow(state.minOfDay, c.fromMin, c.untilMin);
 }
 
-function g2CanClose() {
-  return state.on || state.nowMs - state.offAtMs >= CONFIG.minOffMs;
-}
-
-function g1CanOpen() {
-  return !state.wantG1 || state.nowMs - state.g1OnAtMs >= CONFIG.g1.minOnMs;
-}
-
-function setWant(g1, g2) {
-  if (g1 && !state.wantG1) state.g1OnAtMs = state.nowMs;
-  state.wantG1 = g1;
-  return g2;
-}
-
-function updateStreaks(dt) {
-  let ms = dt * 1000;
-  let s = fresh() ? state.st : null;
-  let u = (s && typeof s.u === "number") ? s.u : 0;
-  let div = s !== null && s.em === true && s.src === "divert";
-  state.highMs = (div && u >= CONFIG.onPct) ? state.highMs + ms : 0;
-  state.lowMs = (u <= CONFIG.offPct) ? state.lowMs + ms : 0;
-  state.halfMs = (div && u <= CONFIG.store.bothPct) ? state.halfMs + ms : 0;
-  state.divMs = (div && u > 0) ? state.divMs + ms : 0;
-  state.idleMs = div ? 0 : state.idleMs + ms;
-}
-
-// ---- Probe: open geyser 2 briefly and measure the grid step --------------------
-
-function startProbe(why) {
-  state.probe = true;
-  state.prWhy = why;
-  state.prT0 = state.nowMs;
-  state.prP0 = state.grid;
-  log("probe (" + why + ") at grid " + state.grid + " W");
-  return setWant(false, false);
-}
-
-function endProbe(res) {
-  state.probe = false;
-  state.lastProbeMs = state.nowMs;
-  log("probe result: " + res);
-  if (res === "full") {
-    state.fullMs = state.nowMs;
+// Geyser 2 at the pasteurisation temperature: restart the week (persist hourly).
+function notePast(tG2) {
+  if (tG2 < CONFIG.past.targetC || !state.timeFresh) return;
+  state.pastTs = state.unixtime;
+  state.pastRunMs = 0;
+  if (state.pastFail || state.unixtime - state.pastSaved >= 3600) {
     state.pastFail = false;
-    if (state.timeFresh) state.pastTs = state.unixtime;
     state.kvsDirty = true;
-    state.mode = "norm";
-    return setWant(true, false);
   }
-  state.bypass = true; // resume without the min-off dwell
-  if (state.prWhy === "store" && res === "draw") {
-    state.mode = "norm"; // more surplus than geyser 2 alone: both
-    state.bothPending = true;
-    return setWant(true, true);
-  }
-  return setWant(false, true);
 }
 
-function probeStep() {
-  let p = CONFIG.probe;
-  if (state.gridMs >= state.prT0 + p.settleMs) {
-    let dropKw = (state.prP0 - state.grid) / 1000;
-    if (dropKw >= p.drawFrac * CONFIG.g2Kw) return endProbe("draw");
-    if (dropKw < p.fullFrac * CONFIG.g2Kw) return endProbe("full");
-    return endProbe("unclear");
-  }
-  if (state.nowMs - state.prT0 > 30000) return endProbe("unclear"); // no EM reading
-  return setWant(false, false);
-}
-
-// ---- Decision -----------------------------------------------------------------
-
-// geyser 2 alongside a connected geyser 1 (norm)
-function bothRule(s) {
-  if (s.em !== true || full() || s.tEst < s.sp - CONFIG.hystC) return false;
-  if (state.bothPending) return true;
-  if (s.src !== "divert") return false;
-  if (state.on) return state.lowMs < CONFIG.offMs;
-  return state.highMs >= CONFIG.onMs && s.tEst >= s.sp;
-}
-
-// Returns geyser 2's wanted state; sets state.wantG1.
-function decide() {
+// "g1" or "g2"
+function target() {
   let s = fresh() ? state.st : null;
-  if (!CONFIG.enabled || s === null || typeof s.tEst !== "number" || typeof s.sp !== "number") {
-    state.probe = false;
+  if (!CONFIG.enabled || s === null || typeof s.tEst !== "number" || typeof s.sp !== "number" ||
+      typeof s.tG2 !== "number" || state.nowMs < state.blockUntilMs) {
     state.mode = "norm";
-    return setWant(true, false);
+    return "g1";
   }
-  if (state.probe) return probeStep();
+  let tG2 = s.tG2;
+  notePast(tG2);
   let need = s.need === true || s.tEst < s.sp;
   let em = s.em === true;
   let st = CONFIG.store;
   let c = CONFIG.past;
-  let isFull = full();
+  let g2Max = CONFIG.g2.maxC;
 
   // weekly grid pasteurisation of geyser 2 (geyser 1 first when it needs heat)
-  if (pastDue() && !isFull) {
+  if (pastDue() && tG2 < c.targetC) {
     if (state.mode === "past") state.pastRunMs += CONFIG.sampleMs;
     if (state.pastRunMs >= c.maxMs) {
-      log("geyser 2 pasteurisation: no thermostat cut-out in time");
+      log("geyser 2 pasteurisation: " + c.targetC + " C not reached in time");
       state.pastFail = true;
       state.pastTs = state.unixtime - (c.everyDays - 1) * 86400; // retry tomorrow
+      state.pastRunMs = 0;
       state.kvsDirty = true;
     } else if (!need && (state.mode === "past" || (g2CanClose() && g1CanOpen()))) {
+      if (state.mode !== "past") log("-> past");
       state.mode = "past";
-      if (state.on && gridNow() && state.nowMs - state.onAtMs >= c.minOnMs &&
-          s.u >= CONFIG.onPct && state.nowMs - state.lastProbeMs >= c.probeEveryMs) {
-        return startProbe("past");
-      }
-      return setWant(false, true);
+      return "g2";
     }
-  } else {
+  } else if (!pastDue()) {
     state.pastRunMs = 0;
   }
   if (state.mode === "past") state.mode = "norm";
 
   if (state.mode === "store") {
-    if (need || !em || isFull || s.tEst < st.aboveC - st.hystC || state.idleMs >= st.idleMs) {
+    if (need || !em || tG2 >= g2Max || s.tEst < st.aboveC - st.hystC || state.idleMs >= st.idleMs) {
       state.mode = "norm";
       log("store -> norm");
     } else {
-      if (state.highMs >= CONFIG.onMs && gridNow() &&
-          state.nowMs - state.lastProbeMs >= CONFIG.probe.gapMs) {
-        return startProbe("store");
-      }
-      return setWant(false, true);
+      return "g2";
     }
   }
 
-  // norm: enter store?
-  if (st.enabled && em && !isFull && !need && s.tEst >= st.aboveC && g2CanClose() && g1CanOpen() &&
-      ((s.src === "hot" && s.uDiv > 0) ||
-       (state.divMs >= st.enterMs && (!state.on || state.halfMs >= st.enterMs)))) {
+  if (st.enabled && em && !need && s.tEst >= st.aboveC && tG2 < g2Max - CONFIG.g2.hystC &&
+      g2CanClose() && g1CanOpen() &&
+      ((s.src === "hot" && s.uDiv > 0) || state.divMs >= st.enterMs)) {
     state.mode = "store";
-    state.bothPending = false;
     state.idleMs = 0;
     log("norm -> store");
-    return setWant(false, true);
+    return "g2";
   }
-  return setWant(true, bothRule(s));
+  return "g1";
 }
 
-// ---- Outputs --------------------------------------------------------------------
+// ---- Outputs: break-before-make -------------------------------------------------------
 
 function onSwitch(res, ec, em) {
   if (ec !== 0) log("Switch.Set failed: " + em);
 }
 
-function apply(want) {
-  if (want && !state.on && !state.bypass && state.nowMs - state.offAtMs < CONFIG.minOffMs) want = false;
-  state.bypass = false;
+function setG2(want) {
+  if (want && !state.on && state.nowMs - state.offAtMs < CONFIG.g2.minOffMs) want = false;
   if (want) {
-    if (!state.on || state.nowMs - state.sentMs >= CONFIG.reassertMs) {
-      if (!state.on) {
-        log("connect geyser 2");
-        state.onAtMs = state.nowMs;
-      }
+    if (!state.on || state.nowMs - state.sentMs >= CONFIG.g2.reassertMs) {
+      if (!state.on) log("connect geyser 2");
       state.sentMs = state.nowMs;
       state.on = true;
-      state.bothPending = false;
-      Shelly.call("Switch.Set", { id: CONFIG.switchId, on: true, toggle_after: CONFIG.toggleAfterS }, onSwitch);
+      Shelly.call("Switch.Set", { id: CONFIG.switchId, on: true, toggle_after: CONFIG.g2.toggleS }, onSwitch);
     }
   } else if (state.on) {
     log("disconnect geyser 2");
@@ -385,28 +308,70 @@ function apply(want) {
   }
 }
 
+function setWantG1(g1) {
+  if (g1 && !state.wantG1) state.g1OnAtMs = state.nowMs;
+  if (!g1 && state.wantG1) state.g1OffSinceMs = -1;
+  state.wantG1 = g1;
+}
+
+function sequence(t) {
+  let g2 = false;
+  // Asking for geyser 2 without getting it (no confirmation, dwell): don't sit
+  // with nothing connected — back to geyser 1 and pause the staging.
+  state.waitMs = (t === "g2" && !state.on) ? state.waitMs + CONFIG.sampleMs : 0;
+  if (state.waitMs > CONFIG.g2.closeWaitMs) {
+    log("geyser 2 did not close: back to geyser 1");
+    state.waitMs = 0;
+    state.mode = "norm";
+    state.blockUntilMs = state.nowMs + CONFIG.g2.blockMs;
+    t = "g1";
+  }
+  if (t === "g2") {
+    setWantG1(false);                   // 1. open geyser 1 ...
+    g2 = g1Open(!state.on);             // 2. ... close geyser 2 once confirmed open
+  } else if (!state.on) {
+    setWantG1(true);                    // geyser 2 reads open: geyser 1 back
+  }
+  // Interlock: geyser 1 seen on (or unconfirmed) while geyser 2 is on -> open now.
+  if (state.on && !g1Open(false)) {
+    if (state.g1Out === true && state.nowMs - state.g1ReadMs <= CONFIG.g1.readOkMs) {
+      log("INTERLOCK: geyser 1 on while geyser 2 on");
+      state.g1ClashMs = state.nowMs;
+    }
+    g2 = false;
+  }
+  setG2(g2);
+}
+
 function onG1(res, ec, em) {
   state.g1InFlight = false;
   let ok = ec === 0 && res && res.code === 200;
   state.g1Fails = ok ? 0 : state.g1Fails + 1;
-  if (!ok) state.g1Sent = null; // resend next tick
+  if (!ok) {
+    state.g1Sent = null; // resend next tick
+    return;
+  }
+  if (state.g1Sent === false) {
+    state.g1OffAckMs = state.g1SentMs;
+    if (state.g1OffSinceMs < 0) state.g1OffSinceMs = state.g1SentMs;
+  }
 }
 
 // Command geyser 1's Shelly on change and every reassertMs (OFF self-expires).
 function serviceG1() {
   if (!CONFIG.g1.enabled) return;
-  if (state.g1Sent === state.wantG1 && state.nowMs - state.g1SentMs < CONFIG.reassertMs) return;
+  if (state.g1Sent === state.wantG1 && state.nowMs - state.g1SentMs < CONFIG.g1.reassertMs) return;
   if (state.g1InFlight && state.nowMs - state.g1ReqMs <= 10000) return;
   if (state.g1Sent !== state.wantG1) log("geyser 1 " + (state.wantG1 ? "ON" : "OFF"));
   state.g1Sent = state.wantG1;
   state.g1SentMs = state.nowMs;
   state.g1InFlight = true;
   state.g1ReqMs = state.nowMs;
-  let url = CONFIG.g1.url + (state.wantG1 ? "&on=true" : "&on=false&toggle_after=" + CONFIG.toggleAfterS);
+  let url = CONFIG.g1.setUrl + (state.wantG1 ? "&on=true" : "&on=false&toggle_after=" + CONFIG.g1.offToggleS);
   Shelly.call("HTTP.GET", { url: url, timeout: CONFIG.g1.timeoutS }, onG1);
 }
 
-// ---- Inputs: dimmer status, then the EM, one request at a time ---------------------
+// ---- Inputs: dimmer status, then geyser 1's relay, one request at a time ------------
 
 function poll() {
   if (state.inFlight) {
@@ -431,17 +396,17 @@ function onStatus(res, ec, em) {
   } catch (e) {
     print("[g2] onStatus error: " + e);
   }
-  Shelly.call("HTTP.GET", { url: CONFIG.em.url, timeout: CONFIG.house.timeoutS }, onGrid);
+  Shelly.call("HTTP.GET", { url: CONFIG.g1.getUrl, timeout: CONFIG.g1.timeoutS }, onG1Read);
 }
 
-function onGrid(res, ec, em) {
+function onG1Read(res, ec, em) {
   state.inFlight = false;
   if (ec !== 0 || !res || res.code !== 200) return;
   let g = null;
   try { g = JSON.parse(res.body); } catch (e) { g = null; }
-  if (g && typeof g.act_power === "number") {
-    state.grid = g.act_power;
-    state.gridMs = state.nowMs;
+  if (g && typeof g.output === "boolean") {
+    state.g1Out = g.output;
+    state.g1ReadMs = state.nowMs;
   }
 }
 
@@ -459,8 +424,8 @@ function raw(key, present) {
 function updateFaults() {
   let list = "";
   if (raw("house", !fresh())) list = list + ",house";
-  if (raw("em", !gridFresh())) list = list + ",em";
-  if (raw("g1", CONFIG.g1.enabled && state.g1Fails >= 3)) list = list + ",g1";
+  if (state.nowMs - state.g1ClashMs < 600000 || raw("g1", CONFIG.g1.enabled &&
+      (state.g1Fails >= 3 || state.nowMs - state.g1ReadMs > 30000))) list = list + ",g1";
   if (raw("kvs", state.kvsErr)) list = list + ",kvs";
   if (state.pastFail) list = list + ",g2past";
   state.faultText = list.length > 0 ? list.slice(1) : "OK";
@@ -485,6 +450,7 @@ function serviceMisc() {
   let fault = state.faultText !== "OK";
   if (state.kvsDirty && state.kvsLoaded) {
     state.kvsDirty = false;
+    state.pastSaved = state.pastTs;
     call = ["KVS.Set", { key: CONFIG.kvsKey, value: JSON.stringify({ p: state.pastTs, f: state.pastFail }) }];
     cb = onKvsSave;
   } else if (v.enabled && state.pub.fault !== fault) {
@@ -505,7 +471,10 @@ function onKvsLoad(res, ec, em) {
   if (ec === 0 && res && typeof res.value === "string") {
     let v = null;
     try { v = JSON.parse(res.value); } catch (e) { v = null; }
-    if (v && typeof v.p === "number") state.pastTs = v.p;
+    if (v && typeof v.p === "number") {
+      state.pastTs = v.p;
+      state.pastSaved = v.p;
+    }
     if (v && v.f === true) state.pastFail = true;
   }
   state.kvsLoaded = true;
@@ -517,10 +486,9 @@ function onHttpStatus(req, res) {
   res.headers = [["Content-Type", "application/json"]];
   res.body = JSON.stringify({
     output: state.on,
-    force: state.mode === "past" && !state.probe,
-    mode: state.probe ? "probe" : state.mode,
+    force: state.mode === "past" && state.on,
+    mode: state.mode,
     g1: state.wantG1,
-    full: full(),
     past: state.pastTs,
     faults: state.faultText,
   });
@@ -540,7 +508,7 @@ function step() {
   if (!state.kvsLoaded && state.nowMs >= 30000) state.kvsLoaded = true;
 
   updateStreaks(dt);
-  apply(decide());
+  sequence(target());
   serviceG1();
   updateFaults();
   poll();
@@ -548,8 +516,8 @@ function step() {
 
   if (CONFIG.debug && state.ticks % CONFIG.logEveryTicks === 0) {
     let s = state.st;
-    log(state.mode + (s ? (" src=" + s.src + " u=" + s.u + " tE=" + s.tEst + " sp=" + s.sp) : " no status") +
-      " g1=" + state.wantG1 + " g2=" + state.on + " grid=" + state.grid + " f=" + state.faultText);
+    log(state.mode + (s ? (" src=" + s.src + " u=" + s.u + " t1=" + s.tEst + " t2=" + s.tG2 + " sp=" + s.sp) : " no status") +
+      " g1=" + state.wantG1 + "/" + state.g1Out + " g2=" + state.on + " f=" + state.faultText);
   }
 }
 

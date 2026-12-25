@@ -7,13 +7,13 @@ holds grid power at 0 kW by telling the [house-diverter](../house-diverter/) on 
 ```
 every 2 s:  em1:0 (local, unsmoothed) -> PI -> wanted kW
             GET http://192.168.1.23/script/1/div?kw=<kW>
-            <- {"applied": <kW actually applied>, "max": <connected element kW>}
+            <- {"applied": <kW actually applied>, "max": <kW deliverable within 18 A>}
 ```
 
 | | |
 |---|---|
 | PI | `kp` 0.2 kW/kW, `ki` 0.04 kW/kW/s. Output 0 to `max`, with clamping anti-windup at both ends. |
-| Units | **kW**, not %. The dimmer converts kW to a percentage of whatever is connected (1.88 or 3.76 kW), so switching geyser 2 needs no gain change here. |
+| Units | **kW**, not %. The dimmer converts kW to a percentage of whatever is connected (3.2 kW, or 6.35 kW if both are on), so the loop gain is the same either way and needs no retuning. `max` is the deliverable kW after the dimmer's 18 A current cap (about 2.6 kW with both), so the integral can't wind up against it. Closed-loop tests at both loads use the real whole-step brightness: settles in about 1 min, ripple ±50 W (one element) and ±110 W (both). |
 | Tracking | Back-calculation towards the dimmer's **applied** kW, but only when that figure is clearly outside the last two commands. The reply describes the dimmer's last tick, which used an older command. **Below both:** the dimmer is limiting (65 °C maximum), so the integral comes down and there's no windup. **Above both:** the dimmer's temperature controller leads, so the integral follows up and the handover is bumpless. |
 | Dimmer silent | After 3 missed replies, the output goes to 0 and the integral resets. It keeps sending every tick, and the dimmer treats a silent EM as "no diversion". |
 | Faults | `boolean:200` Solar diverter fault; `text:200` `OK`, `link` (dimmer not answering for 60 s) or `meter` (no `em1:0`); `number:200` wanted diversion kW; all in `group:200`. |

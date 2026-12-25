@@ -34,7 +34,7 @@ let CONFIG = {
   ki: 0.04,        // kW per kW per second
   trackS: 5,       // back-calculation time constant towards the applied kW
   trackTolKw: 0.05, // ignore applied-vs-command differences below this (rounding)
-  maxKwDefault: 1.88, // connected element kW until the dimmer reports it
+  maxKwDefault: 3.2, // connected element kW until the dimmer reports it (3 kW elements)
 
   dimmer: {
     url: "http://192.168.1.23/script/1/div?kw=",

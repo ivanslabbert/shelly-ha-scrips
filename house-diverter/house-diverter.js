@@ -49,8 +49,22 @@ let CONFIG = {
   sampleMs: 2000,      // control loop period
 
   // ---- Elements (kW) -------------------------------------------------------
-  g1Kw: 1.88, // measured at full output (calibration sweep 2026-11-14)
-  g2Kw: 1.88, // assumed equal to geyser 1 (2 kW nominal)
+  // New geysers 2026-12-25: 3 kW / 230 V elements (~18 ohm), measured via the
+  // EM at ~240 V: geyser 1 3.15-3.35 kW, geyser 2 3.08-3.18 kW.
+  g1Kw: 3.2,
+  g2Kw: 3.15,
+
+  // ---- Regulator circuit current limit (20 A circuit: NEVER above 18 A) ------
+  // The output is capped so that the RMS current of whatever MAY be connected
+  // stays <= maxA: I = sqrt(u/100) * V * sum(1/ohm). One element at full is
+  // ~14 A (no cap); both connected (which .24 never does) caps u at ~40 %. An
+  // unknown geyser 2 relay counts as connected.
+  amps: {
+    maxA: 18,
+    g1Ohm: 18.0,
+    g2Ohm: 18.0,
+    vDefault: 253, // supply voltage when the dimmer can't read it (230 V + 10 %)
+  },
 
   // ---- Geyser 1 minimum temperature (proportional band) --------------------
   temp: {
@@ -94,7 +108,7 @@ let CONFIG = {
     // Static loss coefficient W/K: start value, then learnt from draw corrections
     // (persisted). 2026-11-15: geyser 1 has an internal leak (wet insulation),
     // so it starts high. SANS 151 new 150 L ~1.75.
-    uaWK: 6.0,
+    uaWK: 2.0, // new tank 2026-12-25 (the leaky one had needed ~6)
     adapt: { gain: 0.3, minH: 2, minUa: 1.5, maxUa: 20 },
     ambC: 20,   // ambient around the geyser
     thermostatC: 90,   // estimate never exceeds the real thermostat cut-out
@@ -117,6 +131,8 @@ let CONFIG = {
   // gives the relay (output) and force (weekly grid pasteurisation of geyser 2).
   g2: {
     enabled: true,
+    sensor: "temperature:101", // DS18B20 on geyser 2's outlet fitting (this add-on)
+    maxC: 65,                  // backstop: no heat into geyser 2 alone at/above this
     url: "http://192.168.1.24/script/1/status",
     timeoutS: 3,
     staleMs: 15000, // no good reading for this long -> assume geyser 2 off
@@ -219,6 +235,9 @@ let state = {
   g2Fails: 0,
   relayNext: "g1",
   need: false,       // geyser 1 wants heat (reported to the staging brain)
+  tG2: null,         // geyser 2 tank (outlet-fitting sensor)
+  volts: null,       // supply voltage (dimmer's own measurement)
+  cap: 100,          // current-limit cap on u (%)
 
   // other-HTTP channel (G2 relay poll + flat watch)
   ohInFlight: false,
@@ -252,7 +271,7 @@ let state = {
   vcWarned: false,
 
   // faults: raw-since timestamps (-1 = not present) and the active list
-  since: { em: -1, sensor: -1, clock: -1, g1: -1, g2: -1, flat: -1, light: -1, kvs: -1, overtemp: -1 },
+  since: { em: -1, sensor: -1, sensor2: -1, clock: -1, g1: -1, g2: -1, flat: -1, light: -1, kvs: -1, overtemp: -1 },
   faultText: "OK",
 };
 
@@ -409,6 +428,10 @@ function readClock() {
 function readPipe() {
   let st = Shelly.getComponentStatus(CONFIG.temp.sensor);
   state.tPipe = (st && typeof st.tC === "number") ? st.tC : null;
+  let s2 = Shelly.getComponentStatus(CONFIG.g2.sensor);
+  state.tG2 = (s2 && typeof s2.tC === "number") ? s2.tC : null;
+  let l = Shelly.getComponentStatus("light:" + CONFIG.out.lightId);
+  state.volts = (l && typeof l.voltage === "number" && l.voltage > 150) ? l.voltage : null;
 }
 
 // ---- Tank estimate ------------------------------------------------------------
@@ -546,8 +569,29 @@ function control(dt) {
     u = 100;            // geyser 2 alone: weekly grid pasteurisation
     src = "g2past";
   }
+  if (!state.g1On && state.g2On && state.tG2 !== null && state.tG2 >= CONFIG.g2.maxC) {
+    u = 0;              // backstop: geyser 2 at its maximum
+    src = "hot";
+  }
+  state.cap = capPct();
+  if (u > state.cap) u = state.cap; // 18 A circuit limit, always last
   state.u = u;
   state.src = src;
+}
+
+// Highest output (%) that keeps the regulator current <= amps.maxA for every
+// element that may be connected (geyser 2 counted while its relay is unknown).
+function capPct() {
+  let a = CONFIG.amps;
+  let c = CONFIG.g2;
+  // never read: maybe on for the first 150 s of uptime; lost: for 150 s after
+  // the last reading (its ON self-expires after 120 s)
+  let g2Maybe = state.g2On || (c.enabled && (state.g2Ms < 0 ? state.nowMs < 150000 :
+    (state.nowMs - state.g2Ms > c.staleMs && state.nowMs - state.g2Ms < 150000)));
+  let v = state.volts === null ? a.vDefault : state.volts * 1.02;
+  let iFull = v * ((state.g1On ? 1 / a.g1Ohm : 0) + (g2Maybe ? 1 / a.g2Ohm : 0));
+  if (iFull <= a.maxA) return 100;
+  return 100 * (a.maxA / iFull) * (a.maxA / iFull);
 }
 
 // ---- Other-HTTP channel: the flat watch (when due), else one contactor per tick --
@@ -727,7 +771,7 @@ function onDiv(req, res) {
   res.headers = [["Content-Type", "application/json"]];
   res.body = JSON.stringify({
     applied: Math.round(appliedKw() * 1000) / 1000,
-    max: connectedKw(),
+    max: Math.round(connectedKw() * state.cap / 100 * 1000) / 1000, // deliverable within 18 A
   });
   res.send();
 }
@@ -747,6 +791,7 @@ function updateFaults() {
   let list = "";
   if (raw("em", !state.divFresh)) list = list + ",em";
   if (raw("sensor", state.tPipe === null)) list = list + ",sensor";
+  if (raw("sensor2", CONFIG.g2.enabled && state.tG2 === null)) list = list + ",sensor2";
   if (raw("clock", !state.timeFresh)) list = list + ",clock";
   if (raw("g1", CONFIG.g1.enabled && state.g1Fails >= 3)) list = list + ",g1";
   if (raw("g2", CONFIG.g2.enabled && state.g2Fails >= 3)) list = list + ",g2";
@@ -922,6 +967,8 @@ function statusObj() {
     em: state.divFresh,
     tEst: round1(state.tEst),
     tPipe: state.tPipe,
+    tG2: state.tG2,
+    cap: round1(state.cap),
     faults: state.faultText,
   };
 }

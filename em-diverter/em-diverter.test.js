@@ -130,6 +130,7 @@ function closedLoop(houseOpts) {
   const hd = house.load(houseOpts);
   hd.CONFIG.debug = false;
   hd.CONFIG.tank.sensorIsTank = false; // model-driven estimate (tEst set below)
+  hd.CONFIG.g2.enabled = false;        // geyser 1 only
   hd.setSys("12:00", 1794600000, 0);
   hd.setPipe(30);
   hd.state.tEst = 60; // hot: temperature controller idle, diversion only
@@ -155,7 +156,7 @@ test("closed loop: 1.2 kW surplus is soaked up and grid settles near 0", functio
   L.step(90); // 3 min
   const grid = L.em.state.gridKw;
   near(grid, 0, 0.08, "grid kW");
-  near(L.hd.state.u / 100 * 1.88, 1.2, 0.1, "geyser 1 takes the surplus");
+  near(L.hd.state.u / 100 * L.hd.CONFIG.g1Kw, 1.2, 0.1, "geyser 1 takes the surplus");
 });
 
 test("closed loop: 65 °C limit stops heating without EM windup; release resumes fast", function () {
@@ -179,3 +180,91 @@ test("closed loop: sun gone -> diversion falls to 0 within 45 s", function () {
   L.step(18);
   assert.equal(L.hd.state.uDiv, 0);
 });
+
+// ---- 3.2 kW (one element) and 6.4 kW (both, throttled to 18 A) -------------
+// Plant model from the light's actual WHOLE-STEP brightness (inverse curve), so
+// the coarser kW per step with 6.4 kW connected is part of the test.
+
+function inverseCurve(curve, b) {
+  if (b <= curve[0][1]) return 0;
+  for (let i = 1; i < curve.length; i++) {
+    if (b <= curve[i][1]) {
+      const a = curve[i - 1], c = curve[i];
+      return a[0] + (c[0] - a[0]) * (b - a[1]) / (c[1] - a[1]);
+    }
+  }
+  return 100;
+}
+
+function loadLoop(both, solarKw) {
+  const em = fresh();
+  const hd = house.load();
+  hd.CONFIG.debug = false;
+  hd.setSys("12:00", 1794600000, 0);
+  hd.setPipe(58);                       // sensor = tank: above the 55 °C setpoint, below max
+  hd.setStatus("temperature:101", { id: 101, tC: 40 });
+  hd.setStatus("light:0", { output: false, brightness: 0, voltage: 240 });
+  hd.setHttp(hd.CONFIG.g2.url, 200, JSON.stringify({ output: both, force: false }));
+  hd.state.g1Kwh = 5;
+  hd.state.g2Ms = 0;
+  const plant = { base: 0.4, solar: solarKw, grid: [] };
+  const step = function (n) {
+    for (let i = 0; i < n; i++) {
+      const l = hd.callsOf("Light.Set").length ? hd.lastCall("Light.Set") : { on: false };
+      const frac = l.on ? inverseCurve(hd.CONFIG.out.curve, l.brightness) / 100 : 0;
+      const drawn = frac * hd.connectedKw();
+      const g = plant.base - plant.solar + drawn;
+      plant.grid.push(g);
+      em.setGrid(g * 1000);
+      em.step();
+      hd.step();
+    }
+  };
+  em.setDimmer(function (kw) { return { code: 200, body: JSON.stringify(hd.sendDiv(kw)) }; });
+  return { em: em, hd: hd, plant: plant, step: step };
+}
+
+function settled(L, n) {
+  const g = L.plant.grid.slice(-n);
+  const mean = g.reduce((a, b) => a + b, 0) / g.length;
+  const dev = Math.max.apply(null, g.map((x) => Math.abs(x - mean)));
+  return { mean: mean, dev: dev };
+}
+
+for (const both of [false, true]) {
+  const label = both ? "6.4 kW (both, capped)" : "3.2 kW (one element)";
+
+  test("tuning " + label + ": 2 kW surplus soaked, grid settles near 0 without hunting", function () {
+    const L = loadLoop(both, 2.4);
+    L.step(150); // 5 min
+    const r = settled(L, 60);
+    near(r.mean, 0, 0.08, "grid mean kW");
+    assert.ok(r.dev < 0.2, "grid ripple " + r.dev.toFixed(3) + " kW");
+    assert.equal(L.hd.connectedKw(), both ? L.hd.CONFIG.g1Kw + L.hd.CONFIG.g2Kw : L.hd.CONFIG.g1Kw);
+  });
+
+  test("tuning " + label + ": step changes in surplus settle within 2 min", function () {
+    const L = loadLoop(both, 1.4);
+    L.step(120);
+    L.plant.solar = 2.6; // cloud clears
+    L.step(60);
+    near(settled(L, 15).mean, 0, 0.1, "after +1.2 kW");
+    L.plant.solar = 1.0; // cloud
+    L.step(60);
+    near(settled(L, 15).mean, 0, 0.1, "after -1.6 kW");
+  });
+
+  test("tuning " + label + ": surplus above what can be delivered -> no windup, current <= 18 A", function () {
+    const L = loadLoop(both, 5.0);
+    L.step(150);
+    const hd = L.hd;
+    const a = hd.CONFIG.amps;
+    const iFull = 240 * ((hd.state.g1On ? 1 / a.g1Ohm : 0) + (hd.state.g2On ? 1 / a.g2Ohm : 0));
+    assert.ok(Math.sqrt(hd.state.u / 100) * iFull <= 18.0001, "current " + (Math.sqrt(hd.state.u / 100) * iFull).toFixed(2) + " A");
+    const maxKw = hd.connectedKw() * hd.state.cap / 100;
+    assert.ok(L.em.state.i <= maxKw + 1e-6, "EM integral " + L.em.state.i.toFixed(2) + " <= deliverable " + maxKw.toFixed(2));
+    L.plant.solar = 0; // sun gone
+    L.step(25);
+    assert.ok(L.hd.state.uDiv < 5, "falls away fast: " + L.hd.state.uDiv);
+  });
+}

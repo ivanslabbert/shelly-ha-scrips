@@ -1,71 +1,79 @@
 # g2-controller
 
-The **house geyser staging controller**. It decides which house geysers are on the shared phase-angle
-regulator. It runs on geyser 2's **Shelly 1 Mini Gen3** (.24):
+The **house geyser staging controller**. It runs on geyser 2's **Shelly 1 Mini Gen3** (.24) and
+decides which house geyser is on the shared phase-angle regulator.
 
-- **Geyser 2:** the local relay drives its contactor (normally open: energised = connected).
-- **Geyser 1:** commanded over HTTP on its own Shelly (.25, which runs no script). Its contactor is also
-  normally open, so .25 is set to `initial_state: on`, input detached, and **every OFF carries
-  `toggle_after: 300`**. If this script, .24 or the network dies, geyser 1 reconnects within 5 min.
+**Exactly one geyser at a time.** Since 2026-12-25 both geysers have **3 kW elements** (about 13–14 A
+each at full output). The regulator is on a **20 A circuit that must never carry more than 18 A**, so
+both at full output (about 28 A) is not allowed. Within 18 A, both together absorb only about 2.6 kW,
+less than one element alone (3.2 kW). So one at a time is also the faster way to use surplus. The
+dimmer's current cap is the backstop if both are ever on.
+
+| Contactor | Driven by | Fail-safe |
+|---|---|---|
+| Geyser 2 | Local relay (NO) | Every ON carries `toggle_after: 120`, re-asserted every 30 s. Power-on default off. |
+| Geyser 1 | .25 over HTTP (NO, no script) | Every OFF carries `toggle_after: 300`, re-asserted every 60 s. Power-on default **on**. |
+
+## Break-before-make interlock
+
+- **Closing geyser 2:** geyser 1 is sent OFF first. Geyser 2 closes only once .25 has been **read
+  back** as off, in a later poll than the acknowledged OFF.
+- **Keeping geyser 2 on:** needs a fresh "geyser 1 is off" reading (≤ 10 s old) and an acknowledged
+  OFF re-assert within 120 s. Otherwise geyser 2 opens. So it always opens before geyser 1's OFF can
+  expire (at least 180 s left).
+- **Geyser 1 seen on while geyser 2 is on** (for example switched in the app): geyser 2 opens at
+  once and the `g1` fault shows for 10 min.
+- **Closing geyser 1:** only after geyser 2's relay reads off.
+- **Script dead:** geyser 2's ON lapses within 120 s; geyser 1's OFF lapses no earlier than 240 s
+  after its last re-assert.
+- **No lockout:** if geyser 2 hasn't closed within 30 s of being asked, geyser 1 comes back and the
+  staging pauses for 10 min.
+
+## Which geyser
 
 Every 4 s it reads the [house-diverter](../house-diverter/) status (`src`, `u`, `uDiv`, `tEst`, `sp`,
-`em`, `need`) and then the EM's grid power (`http://192.168.1.21/rpc/EM1.GetStatus?id=0`). Only one
-request is in flight at a time.
+`em`, `need`, and **`tG2`**, geyser 2's outlet-fitting sensor), then .25's relay.
 
-| Mode | Geyser 1 | Geyser 2 | When |
-|---|---|---|---|
-| **norm** | on | joins when diversion is saturated (≥ 95 % for 60 s) and geyser 1 ≥ its setpoint; off after 60 s at ≤ 30 %, or at once if another mode leads, geyser 1 is more than 2 °C below its setpoint, or the EM link is down | default, and every fallback |
-| **store** | **off** | on, taking all the solar | diversion has led for 60 s and geyser 1 is ≥ `store.aboveC` (58 °C), or geyser 1 is at its 65 °C limit with surplus. Coming from both connected, it also waits until demand fits geyser 2 alone (≤ 45 %) |
-| **past** | **off** | on, the dimmer forces 100 % from the grid | geyser 2 hasn't cut out on its thermostat for 7 days, 13:00–22:00 |
-
-**Leaving store:** geyser 1 needs heat (`need`, or below its setpoint), drops below 56 °C, the EM is
-down, there's been no diversion for 5 min, or geyser 2 saturates (see the probe).
-
-**Why store before geyser 1 goes to 65 °C:** geyser 1 is leaky (2026-11-15, wet insulation) and loses
-heat fast. Geyser 2 feeds geyser 1, so solar stored in geyser 2 reaches the taps anyway. Raise
-`store.aboveC` if geyser 1 is replaced.
-
-**Probe (no geyser 2 sensor):** geyser 2 is opened for about 8 s and the EM grid step measured.
-
-| Grid drop | Meaning | What happens |
+| Mode | Connected | When |
 |---|---|---|
-| ≥ 0.7 × `g2Kw` | geyser 2 was drawing | in store, the surplus exceeds geyser 2, so both are connected; in past, heating continues |
-| < 0.33 × `g2Kw` | geyser 2's thermostat has cut out | geyser 2 counts as **full for 2 h** and as **pasteurised** (its thermostat is at 65 °C); geyser 1 takes the solar |
+| **norm** | geyser 1 | default, and every fallback |
+| **store** | geyser 2 | diversion has led for 60 s, geyser 1 is ≥ `store.aboveC` (58 °C) or at its 65 °C limit with surplus, and geyser 2 is below 62 °C (`g2.maxC` − `g2.hystC`) |
+| **past** | geyser 2, forced to 100 % by the dimmer | geyser 2's sensor hasn't read ≥ 60 °C for 7 days, 13:00–22:00 |
 
-Probes run when store saturates (at most every 5 min) and every 10 min during past. In past, the
-probe only runs after geyser 2 has been on for 60 s.
+- **Leaving store** happens when any of these is true:
+  - geyser 1 needs heat, or drops below 56 °C
+  - geyser 2 reaches 65 °C (full)
+  - the EM link is down
+  - there's been no diversion for 5 min
+- **Pasteurisation:**
+  - Geyser 1 comes first whenever it needs heat.
+  - Any 60 °C reading, from solar or grid, restarts the week. It's persisted to KVS `g2c` `{p, f}` at
+    most hourly.
+  - If geyser 2 doesn't reach 60 °C within 5 h, the `g2past` fault is raised and it retries the next
+    day.
+- **No geyser 2 sensor** (`tG2` null, and the dimmer shows `sensor2`): geyser 2 isn't used.
+- **Dimmer status older than 15 s, or `enabled: false`:** geyser 1 only.
 
-**Pasteurisation:** geyser 1 comes first whenever it needs heat. The run is capped at 5 h a day. If
-the thermostat never cuts out, the `g2past` fault is raised and the run retries the next day. The
-last cut-out time is kept in KVS `g2c` `{p, f}`. With no history, the week starts now.
+Dwells: geyser 2 stays off at least 5 min; geyser 1 stays on at least 5 min after reconnecting.
 
-**Fallbacks:**
-
-| Situation | Geyser 1 | Geyser 2 |
-|---|---|---|
-| Dimmer status older than 15 s, or script disabled | on | off |
-| This script dead | on within 5 min (`toggle_after`) | off within 5 min (`toggle_after`) |
-| After a power cut | on (power-on default) | off (power-on default) |
-
-The script re-asserts both contactors every 60 s, and a watchdog schedule restarts it every 5 min.
-Geyser 2 has a 5 min minimum off-time, which probes skip. Geyser 1 has a 5 min minimum on-time.
+## Status and faults
 
 **Status endpoint** `http://192.168.1.24/script/1/status` returns
-`{output, force, mode, g1, full, past, faults}`. The dimmer polls it for geyser 2's relay and for
-`force`, and polls .25 directly for geyser 1's relay.
+`{output, force, mode, g1, past, faults}`. The dimmer polls it for geyser 2's relay and for `force`.
 
 **Faults:** `boolean:200` / `text:200`, in `group:200` "House geyser 2".
 
 | Code | Meaning |
 |---|---|
 | `house` | dimmer status silent for 60 s |
-| `em` | no grid reading for 60 s |
-| `g1` | commands to .25 failing |
+| `g1` | .25 not answering, or an interlock clash |
 | `kvs` | KVS write failing |
-| `g2past` | pasteurisation found no cut-out |
+| `g2past` | geyser 2 didn't reach 60 °C during pasteurisation |
 
-**`enabled` is false until geyser 2 is confirmed full of water** (the element must never run dry) and
-`g2Kw` is measured. While false, geyser 1 is held on and geyser 2 off.
+**Recommended hardware backstop:** wire each contactor's coil through an auxiliary NC contact of the
+other contactor (an electrical interlock). Then both can never be closed together, even if .25
+reboots with geyser 2 on (its power-on default is ON) or someone switches it in the app.
 
 Deploy: `node tools/deploy.js 192.168.1.24 g2-controller/g2-controller.js g2-controller`.
-Tests: [g2-controller.test.js](g2-controller.test.js).
+Tests: [g2-controller.test.js](g2-controller.test.js). Every test checks that both relays were never
+on together.
