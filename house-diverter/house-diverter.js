@@ -13,12 +13,13 @@
 //
 // Control: several demands, the GREATEST wins (u = max):
 //   uDiv     wanted diversion kW from the EM, as % of connected element kW
-//   uTemp    P controller on the tank estimate around a SCHEDULED setpoint
-//            (50 °C 04:00-10:00 and 20:00-22:00, 55 °C 10:00-20:00), with a
-//            static-loss feed-forward u0 so it settles exactly AT the setpoint:
+//   uTemp    P controller on the tank temperature around the SCHEDULED minimum
+//            g1_min (10 °C 22:00-04:00, 50 °C 04:00-10:00 and 20:00-22:00,
+//            55 °C 10:00-20:00), with a static-loss feed-forward u0 so it
+//            settles exactly AT the setpoint:
 //            u = u0(SP) + (SP - T)/bandC*100; u0 = loss(SP)/g1Kw
-//   g1Guar   100 % after 15:00 if geyser 1 got < g1MinKwh today
 //   past     100 % in the afternoon if the tank has not reached 60 °C for 7 days
+//            (any heating counts — solar resets the week; date kept in KVS)
 // and then a HARD MAXIMUM: at tEst >= maxC every demand is overridden to 0 %.
 // Geyser 1's thermostat is set to 90 °C, so this software limit is what keeps
 // the tank (and geyser 2, which shares the regulator) from overheating.
@@ -69,11 +70,12 @@ let CONFIG = {
   // ---- Geyser 1 minimum temperature (proportional band) --------------------
   temp: {
     sensor: "temperature:100", // DS18B20 on the hot outlet pipe
-    // Setpoint schedule [fromMinuteOfDay, °C], ascending; applies inside the
-    // grid-heating window (win). Unknown clock -> the highest setpoint.
-    sched: [[240, 50], [600, 55], [1200, 50]], // 04:00 50, 10:00 55, 20:00 50
+    // g1_min schedule [fromMinuteOfDay, °C], ascending, from 00:00. Applies
+    // inside the grid-heating window (win). Unknown clock -> the highest.
+    sched: [[0, 10], [240, 50], [600, 55], [1200, 50], [1320, 10]],
+    // 22:00-04:00 10, 04:00 50, 10:00 55, 20:00 50
     bandC: 2,  // P band: 100 % at ~SP - bandC, 0 % just above SP (SP + bandC*u0)
-    hystC: 2,  // G2 / catch-up drop out below SP - hystC
+    hystC: 2,  // model fallback: boot estimate SP - hystC - 0.5 (no sensor)
     maxC: 65,     // HARD MAXIMUM: all heating stops at or above this ...
     maxHystC: 2,  // ... and resumes below maxC - maxHystC
     overC: 3,     // estimate this far above maxC -> "overtemp" fault
@@ -88,12 +90,12 @@ let CONFIG = {
   },
 
   // ---- Grid-heating window (local minutes of day) ---------------------------
-  win: { fromMin: 240, untilMin: 1320 }, // 04:00 .. 22:00
+  win: { fromMin: 0, untilMin: 1440 }, // all day: the night minimum is in sched
 
   // ---- Daily guarantees ------------------------------------------------------
   guar: {
     atMin: 900,    // 15:00: check what each geyser got today
-    g1MinKwh: 3.0, // geyser 1 heat (estimated kWh) below this -> 100 % until met
+    g1MinKwh: 0,   // geyser 1 heat (kWh) below this -> 100 % until met (0 = off)
   },
 
   // ---- Tank estimate (outlet-pipe sensor) ------------------------------------
@@ -132,7 +134,7 @@ let CONFIG = {
   g2: {
     enabled: true,
     sensor: "temperature:101", // DS18B20 on geyser 2's outlet fitting (this add-on)
-    maxC: 65,                  // backstop: no heat into geyser 2 alone at/above this
+    maxC: 68,                  // backstop: no heat into geyser 2 alone at/above this (g2_max)
     url: "http://192.168.1.24/script/1/status",
     timeoutS: 3,
     staleMs: 15000, // no good reading for this long -> assume geyser 2 off
@@ -223,6 +225,7 @@ let state = {
   g1Guar: false,
   hot: false,        // hard maximum active
   pastTs: 0,         // unixtime the estimate last reached past.targetC (persisted)
+  pastSaved: 0,      // pastTs as last written to KVS
   pastActive: false,
 
   // contactors (read from their Shellys)
@@ -525,14 +528,17 @@ function updateMax() {
   }
 }
 
-// Pasteurisation: if the tank has not reached targetC for everyDays, heat it
-// there in the afternoon window. Unknown history starts the clock now.
+// Pasteurisation: if the tank has not reached targetC for everyDays (by any
+// means — solar counts), heat it there in the afternoon window. The date is
+// kept in KVS (survives power cycles, firmware and script updates); unknown
+// history starts the clock now.
 function updatePast() {
   let c = CONFIG.past;
   if (!state.timeFresh) { state.pastActive = false; return; }
   if (state.pastTs <= 0) state.pastTs = state.unixtime;
   if (state.tEst >= c.targetC) {
-    if (state.pastActive) state.kvsForce = true;
+    // reached (solar or grid): restart the week; persist now, then hourly
+    if (state.pastActive || state.unixtime - state.pastSaved >= 3600) state.kvsForce = true;
     state.pastTs = state.unixtime;
     state.pastActive = false;
     return;
@@ -848,6 +854,7 @@ function wantSave() {
 
 function saveState() {
   state.kvsForce = false;
+  state.pastSaved = state.pastTs;
   state.kvsSavedMs = state.nowMs;
   state.savedT = state.tEst;
   state.savedE = state.g1Kwh;
@@ -919,7 +926,10 @@ function onKvsLoad(res, ec, em) {
       }
     }
     if (v && typeof v.a === "number" && v.a > 0) state.ua = v.a;
-    if (v && typeof v.p === "number" && v.p > 0) state.pastTs = v.p;
+    if (v && typeof v.p === "number" && v.p > 0) {
+      state.pastTs = v.p;
+      state.pastSaved = v.p;
+    }
     if (v && typeof v.d === "number") {
       state.accDay = v.d;
       state.g1Kwh = typeof v.e === "number" ? v.e : 0;
@@ -965,6 +975,7 @@ function statusObj() {
     need: state.need,
     sp: setpoint(),
     em: state.divFresh,
+    want: state.divFresh ? Math.round(state.divKw * 100) / 100 : 0,
     tEst: round1(state.tEst),
     tPipe: state.tPipe,
     tG2: state.tG2,

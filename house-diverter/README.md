@@ -1,16 +1,17 @@
 # house-diverter
 
-Solar diverter **and** geyser-1 temperature keeper for two 2 kW house geysers on one phase-angle
+Solar diverter **and** geyser-1 temperature keeper for two 3 kW house geysers on one phase-angle
 power regulator. It runs on a **Shelly Dimmer 0/1-10V PM Gen3**, whose 0-10 V output drives the
 regulator.
 
 - Soaks up solar export by modulating the regulator (grid held at 0 kW). The flat geyser gets
   surplus first, see [geyser-controller](../geyser-controller/).
-- Keeps geyser 1 at a **scheduled setpoint**: **50 °C** 04:00–10:00, **55 °C** 10:00–20:00,
-  **50 °C** 20:00–22:00, and no grid heating 22:00–04:00. It imports from the grid if it has to.
+- Keeps geyser 1 at a **scheduled minimum** (`g1_min`): **10 °C** 22:00–04:00, **50 °C**
+  04:00–10:00, **55 °C** 10:00–20:00, **50 °C** 20:00–22:00. It imports from the grid if it has to.
 - Enforces a **hard 65 °C maximum**. Geyser 1's thermostat is set to **90 °C**, so this software limit
   is what stops the tank overheating on sunny days.
-- **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days.
+- **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days. Solar heating
+  counts. The date is kept in KVS, so it survives power cycles, firmware and script updates.
 - Gives the staging controller on .24 ([g2-controller](../g2-controller/)) what it needs to switch the
   geyser 1 and geyser 2 contactors, and counts whichever elements are connected.
 - Reports faults to the Shelly app through virtual components.
@@ -35,10 +36,10 @@ Several demands are computed each 2 s tick, and the **largest wins** (`u`):
 | Demand | Meaning |
 |---|---|
 | `uDiv` | Wanted diversion kW from the EM, as a % of connected element kW (3.2, 3.15, or 6.35 with both). 0 if the EM has been silent for 10 s. |
-| `uTemp` | P controller with loss feed-forward around the scheduled setpoint (`temp.sched`): `u = u0(SP) + (SP − T)/bandC × 100`. Here `u0` is the static loss at SP as a % of `g1Kw`, so at the setpoint the output exactly balances the loss and the tank **settles at the setpoint**. Only within the grid-heating window; with an unknown clock it uses the highest setpoint. |
-| G1 guarantee | 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads at or above the current setpoint**. The pipe can only read below the tank, so a hot reading is proof enough. |
-| Pasteurise | 100 % between 13:00 and 22:00 if the estimate hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7). With no history, the 7 days count from first boot. |
-| **Hard maximum** | With geyser 1 connected and at `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, the G1 top-up and pasteurisation. Heating resumes below 63 °C. .24 then moves the solar to geyser 2. Geyser 2 alone at `g2.maxC` (65 °C) also forces 0 % (a backstop for .24). |
+| `uTemp` | P controller with loss feed-forward around the scheduled setpoint (`temp.sched`): `u = u0(SP) + (SP − T)/bandC × 100`. Here `u0` is the static loss at SP as a % of `g1Kw`, so at the setpoint the output exactly balances the loss and the tank **settles at the setpoint**. The schedule covers the whole day (`win` 00:00–24:00); with an unknown clock it uses the highest setpoint. |
+| G1 guarantee | **Off** (`g1MinKwh: 0`) since 2026-12-25. When on: 100 % after 15:00 if geyser 1 got less than `g1MinKwh` today (estimated), **unless the pipe sensor itself reads at or above the current setpoint**. The pipe can only read below the tank, so a hot reading is proof enough. |
+| Pasteurise | 100 % between 13:00 and 22:00 if the tank hasn't reached `past.targetC` (60 °C) in `past.everyDays` (7), by any means (solar counts). The date (`hdiv.p` in KVS) is written as soon as 60 °C is reached, then at most hourly. With no history, the 7 days count from first boot. |
+| **Hard maximum** | With geyser 1 connected and at `temp.maxC` (65 °C) or above, **everything is overridden to 0 %**, including solar, the G1 top-up and pasteurisation. Heating resumes below 63 °C. .24 then moves the solar to geyser 2. Geyser 2 alone at `g2.maxC` (68 °C, `g2_max`) also forces 0 % (a backstop for .24). |
 | **Current cap** (last) | `u` never exceeds the level at which the elements that **may** be connected draw 18 A. |
 
 - `u` is a percentage of the **connected** element power. That keeps the PI's gain the same whichever
@@ -91,7 +92,7 @@ The DS18B20 is bound with copper wire and thermal paste to the **brass outlet fi
 the tank**, and insulated, so it reads the tank-top temperature directly. With
 `tank.sensorIsTank: true` (the default since 2026-11-16), `tEst` **is** the sensor reading plus
 `sensorOffsetC` (0). All control acts on it: temperature demand, the 65 °C limit, pasteurisation, and
-the store threshold on .24.
+the staging on .24.
 
 **Why the change (2026-11-16):** the model had counted 6.1 kWh into geyser 1 that day and showed
 59.9 °C, while the sensor read 28 °C and the water was cold. The leaking tank loses heat far faster
@@ -121,12 +122,13 @@ can't overwrite a good value.
 While it waits (up to 60 s), the temperature demand is held off, so a power cut doesn't cause a
 short full-power burst. With no clock or no stored
 value, it starts at 52.5 °C, so geyser 1 gets a short top-up rather than being assumed hot. Tune
-`tank.*` from the logs. The 15:00 G1 guarantee is the backstop if the estimate drifts high.
+`tank.*` from the logs. (Model mode only; with the sensor, `tEst` is the reading.)
 
 ### Contactors (staging on .24)
 
 The staging controller on .24 ([g2-controller](../g2-controller/)) switches both contactors from this
-script's status endpoint (`g1`, `g2`, `need`, `src`, `u`, `uDiv`, `tEst`, `sp`, `em`). The dimmer
+script's status endpoint (`g1`, `g2`, `need`, `src`, `u`, `uDiv`, `tEst`, `sp`, `em`, `want`,
+`tG2`). The dimmer
 polls one contactor per tick, so each is read every 4 s:
 
 - `g1.url`: .25 `Switch.GetStatus`. Unknown for 15 s → **assumed connected** (that contactor's
@@ -143,7 +145,9 @@ With geyser 1 disconnected:
 - The 65 °C limit doesn't block geyser 2.
 - With `force` (geyser 2's weekly grid pasteurisation), the output is 100 % (mode `g2past`).
 
-With nothing connected, diversion is 0 and the EM is told `max: 0`.
+With nothing connected, diversion is 0 and the EM is told `max: 0` (it keeps its last non-zero
+maximum). `want` still shows the kW the EM asks for. .24 uses it as its surplus signal to reconnect a
+geyser.
 
 ## Faults and the Shelly app
 

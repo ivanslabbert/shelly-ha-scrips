@@ -9,8 +9,9 @@ const path = require("path");
 
 const SRC_PATH = path.join(__dirname, "g2-controller.js");
 const EXPORTS = [
-  "CONFIG", "state", "fresh", "target", "sequence", "g1Open", "updateStreaks", "poll",
-  "onStatus", "updateFaults", "serviceG1", "pastDue", "onHttpStatus", "step", "tick", "start",
+  "CONFIG", "state", "fresh", "target", "sequence", "g1Open", "updateSurplus", "updateFull",
+  "updateSel", "g2CanClose", "poll", "onStatus", "updateFaults", "serviceG1", "pastDue",
+  "onHttpStatus", "step", "tick", "start",
 ];
 
 function load(opts) {
@@ -27,6 +28,7 @@ function load(opts) {
   let g1SetOk = true;
   let g1GetOk = true;
   let overlap = false;
+  let kvsSetOk = true;
 
   function check() {
     if (g1 && statuses["switch:0"].output) overlap = true;
@@ -62,7 +64,8 @@ function load(opts) {
         r = Object.prototype.hasOwnProperty.call(kvs, params.key) ?
           [{ value: kvs[params.key] }, 0, ""] : [null, -105, "No value"];
       } else if (method === "KVS.Set") {
-        kvs[params.key] = params.value;
+        if (kvsSetOk) kvs[params.key] = params.value;
+        else r = [null, -1, "flash error"];
       }
       if (cb) cb(r[0], r[1], r[2]);
     },
@@ -88,6 +91,7 @@ function load(opts) {
     setStatus: function (s) { status = s; },
     setG1SetOk: function (ok) { g1SetOk = ok; },
     setG1GetOk: function (ok) { g1GetOk = ok; },
+    setKvsSetOk: function (ok) { kvsSetOk = ok; },
     g1: function () { return g1; },
     setG1: function (on) { g1 = on; check(); },
     overlap: function () { return overlap; },

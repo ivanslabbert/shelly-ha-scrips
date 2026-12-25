@@ -78,15 +78,19 @@ test("tempDemand: P with loss feed-forward around the 55 °C day setpoint", func
   assert.equal(h.tempDemand(null, true), 0);
 });
 
-test("setpoint schedule: 50 °C 04:00-10:00 and 20:00-22:00, 55 °C 10:00-20:00", function () {
+test("g1_min schedule: 10 °C 22:00-04:00, 50 °C 04:00-10:00 and 20:00-22:00, 55 °C 10:00-20:00", function () {
   const h = fresh();
   const at = function (t) { h.setSys(t, T0, 0); h.readClock(); return h.setpoint(); };
+  assert.equal(at("00:00"), 10);
+  assert.equal(at("03:59"), 10);
   assert.equal(at("04:00"), 50);
   assert.equal(at("09:59"), 50);
   assert.equal(at("10:00"), 55);
   assert.equal(at("19:59"), 55);
   assert.equal(at("20:00"), 50);
   assert.equal(at("21:59"), 50);
+  assert.equal(at("22:00"), 10);
+  assert.equal(at("23:59"), 10);
   h.clearSys();
   h.readClock();
   assert.equal(h.setpoint(), 55, "unknown clock -> highest setpoint");
@@ -143,19 +147,27 @@ test("no windup: after a sunny spell, import pulls the output down fast", functi
   assert.equal(h.state.u, 0);
 });
 
-test("temperature band is off outside 04:00-22:00 and on when the clock is unknown", function () {
+test("night (22:00-04:00): only the 10 °C minimum; the highest setpoint when the clock is unknown", function () {
   let h = fresh("22:00");
   h.state.tEst = 50;
   h.setPipe(30);
   h.setGrid(500);
   h.run(1);
   assert.equal(h.state.uTemp, 0);
+  assert.equal(h.state.need, false);
 
   h = fresh("03:59");
   h.state.tEst = 50;
   h.setPipe(30);
   h.run(1);
   assert.equal(h.state.uTemp, 0);
+
+  h = fresh("02:00");
+  h.state.tEst = 7; // below the 10 °C night minimum
+  h.setPipe(7);
+  h.run(1);
+  assert.equal(h.state.uTemp, 100);
+  assert.equal(h.state.need, true);
 
   h = fresh("04:00");
   h.state.tEst = 45; // below the 50 °C morning setpoint
@@ -360,6 +372,7 @@ test("KVS writes are rate-limited", function () {
 
 test("G1 guarantee forces 100 % after 15:00 when today's heat is short", function () {
   const h = fresh("15:00");
+  h.CONFIG.guar.g1MinKwh = 3.0; // off by default since 2026-12-25
   hot(h);
   h.setGrid(1000);
   h.run(1);
@@ -370,6 +383,7 @@ test("G1 guarantee forces 100 % after 15:00 when today's heat is short", functio
 
 test("G1 guarantee ends once the energy is met, and is off at 22:00 / without clock", function () {
   let h = fresh("15:00");
+  h.CONFIG.guar.g1MinKwh = 3.0;
   hot(h);
   h.run(1);
   h.state.g1Kwh = 3.0;
@@ -693,6 +707,7 @@ test("pasteurisation history: unknown starts now; reaching 60 °C resets it; per
 
 test("G1 guarantee stands down when the pipe itself reads hot", function () {
   const h = fresh("16:00");
+  h.CONFIG.guar.g1MinKwh = 3.0; // off by default since 2026-12-25
   h.state.tEst = 60;
   h.setPipe(58); // measured >= the setpoint
   h.setGrid(500);
@@ -724,7 +739,7 @@ test("if the clock never comes, the conservative boot heating starts after 60 s"
   assert.equal(h.state.uTemp, 100);
 });
 
-test("minimum temperature is kept until 21:59 and released at 22:00", function () {
+test("50 °C minimum is kept until 21:59 and drops to 10 °C at 22:00", function () {
   let h = fresh("21:59");
   h.setPipe(30);
   h.state.tEst = 45; // below the 50 °C evening setpoint
@@ -1009,6 +1024,26 @@ test("sensor missing: the model carries on from the last reading, and resyncs", 
   assert.equal(h.state.tEst, 45);
 });
 
+test("geyser 1 at 60 °C on solar: pasteurisation date written to KVS at once, then hourly", function () {
+  const h = load({ kvs: { hdiv: JSON.stringify({ d: 0, t: 55, ts: T0 - 60, e: 0, p: T0 - 3 * 86400 }) } });
+  h.CONFIG.debug = false;
+  h.setSys("13:00", T0, 0);
+  h.setDiv(1);
+  h.setPipe(60.5);
+  h.run(3);
+  assert.equal(h.state.pastTs, T0);
+  assert.equal(JSON.parse(h.kvs.hdiv).p, T0, "persisted without waiting for the 15 min save");
+  const n = h.calls.filter((c) => c.method === "KVS.Set").length;
+  h.setSys("13:30", T0 + 1800, 0);
+  h.run(5);
+  assert.equal(h.calls.filter((c) => c.method === "KVS.Set").length, n, "not again within the hour");
+  h.setSys("14:01", T0 + 3700, 0);
+  h.run(2);
+  assert.equal(JSON.parse(h.kvs.hdiv).p, T0 + 3700);
+  const h2 = load({ kvs: { hdiv: h.kvs.hdiv } });
+  assert.equal(h2.state.pastTs, T0 + 3700, "survives a restart");
+});
+
 test("max limit and pasteurisation act on the sensor", function () {
   const h = load();
   h.CONFIG.debug = false;
@@ -1097,17 +1132,17 @@ test("geyser 2 sensor: in the status, sensor2 fault when missing", function () {
   assert.ok(h.state.faultText.indexOf("sensor2") !== -1, h.state.faultText);
 });
 
-test("backstop: no heat into geyser 2 alone at its maximum", function () {
+test("backstop: no heat into geyser 2 alone at its maximum (g2_max 68 °C)", function () {
   const h = fresh3kw("14:00");
   hot(h);
   h.setHttp(h.CONFIG.g1.url, 200, JSON.stringify({ id: 0, output: false }));
   h.setHttp(h.CONFIG.g2.url, 200, JSON.stringify({ output: true, force: true }));
-  h.setStatus("temperature:101", { id: 101, tC: 64 });
+  h.setStatus("temperature:101", { id: 101, tC: 67.9 });
   h.setDiv(0);
   h.run(4);
   assert.equal(h.state.src, "g2past");
   assert.equal(h.state.u, 100);
-  h.setStatus("temperature:101", { id: 101, tC: 65.1 });
+  h.setStatus("temperature:101", { id: 101, tC: 68 });
   h.run(1);
   assert.equal(h.state.u, 0);
   assert.equal(h.state.src, "hot");

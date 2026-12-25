@@ -21,7 +21,7 @@ One folder per script, named for the script. Each folder is self-contained:
 | [geyser-controller](geyser-controller/) | Solar-surplus geyser on/off control (Shelly 1 Mini Gen 3 + remote EM Gen3). |
 | [em-diverter](em-diverter/) | Solar-diversion PI on the EM Gen3: holds grid at 0 kW by sending wanted kW to the house diverter. |
 | [house-diverter](house-diverter/) | Geyser temperature control, selector and regulator output on a 0-10V dimmer driving a phase-angle regulator. |
-| [g2-controller](g2-controller/) | House geyser staging: one 3 kW geyser at a time on the regulator (18 A circuit limit), break-before-make; solar store and weekly pasteurisation for geyser 2. |
+| [g2-controller](g2-controller/) | House geyser staging: one 3 kW geyser at a time on the regulator (18 A circuit limit), break-before-make; minimum / solar / staggered scenarios, contactor saver, weekly pasteurisation for geyser 2. |
 
 ## The installation
 

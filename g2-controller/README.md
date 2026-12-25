@@ -14,7 +14,51 @@ dimmer's current cap is the backstop if both are ever on.
 | Geyser 2 | Local relay (NO) | Every ON carries `toggle_after: 120`, re-asserted every 30 s. Power-on default off. |
 | Geyser 1 | .25 over HTTP (NO, no script) | Every OFF carries `toggle_after: 300`, re-asserted every 60 s. Power-on default **on**. |
 
+## Heating scenarios
+
+Terms:
+- `g1_min` is the dimmer's scheduled minimum (`sp`): 10 °C 22:00–04:00, 50 °C 04:00–10:00 and
+  20:00–22:00, 55 °C 10:00–20:00.
+- `g1_max` is 65 °C and `g2_max` is 68 °C.
+
+| Mode | Connected | When |
+|---|---|---|
+| **min** (1) | geyser 1; the dimmer's P controller holds it at `g1_min` | geyser 1 below `g1_min` (dimmer `need`). Held until `g1_min` + 1 °C, so the contactor doesn't chatter around the setpoint. |
+| **div** (2) | geyser 1; the EM's PI targets zero export | surplus, and `g1_min` ≤ geyser 1 < `g1_min` + 5 |
+| **stag** (3) | the selected geyser | surplus, and staggered mode is on (see below) |
+| **idle** (4) | nothing | no surplus: both contactors open (contactor saver) |
+| **past** | geyser 2, forced to 100 % by the dimmer | geyser 2 hasn't reached 60 °C for 7 days, 13:00–22:00 |
+| **norm** | geyser 1 | fallback: boot (until surplus is known), dimmer silent, or `enabled: false` |
+
+Priority runs top to bottom: min, then past, then idle/div/stag.
+
+**Surplus:**
+- The dimmer publishes `want`, the kW the EM's PI asks for. It is visible even with both contactors
+  open.
+- Surplus is on once `want` ≥ 0.05 kW for 10 s. It is off after 2 min without, so passing clouds
+  don't cycle the contactors.
+- Surplus needs the EM link (`em`).
+
+**Staggered mode:**
+- Turns on when geyser 1 ≥ `g1_min` + 5 °C and off when it falls below `g1_min` + 3 °C.
+- It starts with the cooler geyser.
+- The selected geyser heats until it is more than 5 °C above the other, or reaches its max. Then the
+  other geyser takes over.
+- A geyser that reached its max is eligible again 2 °C below it. With both at max, nothing is
+  connected.
+- Geyser 2 without a sensor (`tG2` null) counts as full and is never used.
+
+**Contactor saver:** a geyser that shouldn't heat has its contactor open. That covers no surplus,
+setpoint or max reached, and the stagger on the other geyser. Geyser 1 is also open overnight unless
+it falls below 10 °C. Its OFF still self-expires, so if this script dies geyser 1 returns to the
+dimmer's control.
+
+**Minimum off time:** geyser 2 stays off at least 60 s before it closes again.
+
 ## Break-before-make interlock
+
+Every changeover is break-before-make, with at least 2 s between the two contactors. In practice the
+read-back makes it 4–8 s.
 
 - **Closing geyser 2:** geyser 1 is sent OFF first. Geyser 2 closes only once .25 has been **read
   back** as off, in a later poll than the acknowledged OFF.
@@ -23,43 +67,33 @@ dimmer's current cap is the backstop if both are ever on.
   expire (at least 180 s left).
 - **Geyser 1 seen on while geyser 2 is on** (for example switched in the app): geyser 2 opens at
   once and the `g1` fault shows for 10 min.
-- **Closing geyser 1:** only after geyser 2's relay reads off.
+- **Closing geyser 1:** only in the tick after geyser 2's relay reads off.
 - **Script dead:** geyser 2's ON lapses within 120 s; geyser 1's OFF lapses no earlier than 240 s
   after its last re-assert.
-- **No lockout:** if geyser 2 hasn't closed within 30 s of being asked, geyser 1 comes back and the
-  staging pauses for 10 min.
+- **No lockout:** if geyser 2 hasn't closed within 30 s of being asked, geyser 2 is left out for
+  10 min and geyser 1 takes the solar.
 
-## Which geyser
+## Pasteurisation
 
-Every 4 s it reads the [house-diverter](../house-diverter/) status (`src`, `u`, `uDiv`, `tEst`, `sp`,
-`em`, `need`, and **`tG2`**, geyser 2's outlet-fitting sensor), then .25's relay.
-
-| Mode | Connected | When |
-|---|---|---|
-| **norm** | geyser 1 | default, and every fallback |
-| **store** | geyser 2 | diversion has led for 60 s, geyser 1 is ≥ `store.aboveC` (58 °C) or at its 65 °C limit with surplus, and geyser 2 is below 62 °C (`g2.maxC` − `g2.hystC`) |
-| **past** | geyser 2, forced to 100 % by the dimmer | geyser 2's sensor hasn't read ≥ 60 °C for 7 days, 13:00–22:00 |
-
-- **Leaving store** happens when any of these is true:
-  - geyser 1 needs heat, or drops below 56 °C
-  - geyser 2 reaches 65 °C (full)
-  - the EM link is down
-  - there's been no diversion for 5 min
-- **Pasteurisation:**
-  - Geyser 1 comes first whenever it needs heat.
-  - Any 60 °C reading, from solar or grid, restarts the week. It's persisted to KVS `g2c` `{p, f}` at
-    most hourly.
+- **Geyser 2** (this script):
+  - Any reading ≥ 60 °C restarts the week, whether from solar or grid.
+  - Grid pasteurisation runs only if 7 days pass without one: 13:00–22:00, geyser 2 alone at 100 %.
+  - Geyser 1's minimum comes first.
   - If geyser 2 doesn't reach 60 °C within 5 h, the `g2past` fault is raised and it retries the next
     day.
-- **No geyser 2 sensor** (`tG2` null, and the dimmer shows `sensor2`): geyser 2 isn't used.
-- **Dimmer status older than 15 s, or `enabled: false`:** geyser 1 only.
-
-Dwells: geyser 2 stays off at least 5 min; geyser 1 stays on at least 5 min after reconnecting.
+- **Geyser 1** (the dimmer): the same rule on geyser 1's sensor. It runs as `need`, which puts .24
+  in min mode.
+- **Storage:** each date is kept in the device's **KVS**: `g2c` `{p, f}` here, `hdiv.p` on the
+  dimmer.
+  - KVS is non-volatile and survives power cycles, firmware updates and script re-deploys.
+  - The date is written as soon as 60 °C is reached, then at most hourly while it stays above.
+  - Unknown history (empty KVS) starts the week from now.
 
 ## Status and faults
 
 **Status endpoint** `http://192.168.1.24/script/1/status` returns
-`{output, force, mode, g1, past, faults}`. The dimmer polls it for geyser 2's relay and for `force`.
+`{output, force, mode, stag, sel, surplus, g1, past, faults}`. The dimmer polls it for geyser 2's
+relay and for `force`.
 
 **Faults:** `boolean:200` / `text:200`, in `group:200` "House geyser 2".
 
@@ -67,7 +101,7 @@ Dwells: geyser 2 stays off at least 5 min; geyser 1 stays on at least 5 min afte
 |---|---|
 | `house` | dimmer status silent for 60 s |
 | `g1` | .25 not answering, or an interlock clash |
-| `kvs` | KVS write failing |
+| `kvs` | KVS write failing (retried every minute) |
 | `g2past` | geyser 2 didn't reach 60 °C during pasteurisation |
 
 **Recommended hardware backstop:** wire each contactor's coil through an auxiliary NC contact of the
@@ -75,5 +109,5 @@ other contactor (an electrical interlock). Then both can never be closed togethe
 reboots with geyser 2 on (its power-on default is ON) or someone switches it in the app.
 
 Deploy: `node tools/deploy.js 192.168.1.24 g2-controller/g2-controller.js g2-controller`.
-Tests: [g2-controller.test.js](g2-controller.test.js). Every test checks that both relays were never
-on together.
+Tests: [g2-controller.test.js](g2-controller.test.js). Every changeover is checked for overlap and
+for the ≥ 2 s gap.
