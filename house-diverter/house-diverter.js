@@ -156,8 +156,8 @@ let CONFIG = {
     // ~25 %, full power (1.88 kW) from 80 %.
     curve: [[0, 24], [3, 28], [7.8, 32], [14.1, 36], [23.3, 40], [32.9, 44], [45.3, 48],
       [54.5, 52], [64, 56], [72, 60], [90.4, 70], [100, 80]],
-    onPct: 3,         // light turns on at demand >= onPct ...
-    offPct: 1,        // ... and off below offPct (hysteresis at the cut-off)
+    onPct: 1,         // light turns on at demand >= onPct (brightness 25, the cut-off) ...
+    offPct: 0,        // ... and off at demand <= offPct (0: only when nothing is wanted)
     minStep: 0.5,     // brightness change needed to send a new Light.Set
     wholeSteps: true,  // fw 2.0.3 silently IGNORES fractional brightness: round
     transitionS: 0.5,
@@ -695,7 +695,7 @@ function onOther(res, ec, em) {
 function writeOutput() {
   let o = CONFIG.out;
   if (state.outOn) {
-    if (state.u < o.offPct) state.outOn = false;
+    if (state.u <= o.offPct) state.outOn = false;
   } else if (state.u >= o.onPct) {
     state.outOn = true;
   }
@@ -753,8 +753,8 @@ function onLightSet(res, ec, em) {
 // ---- Diversion command from the EM ------------------------------------------------
 
 // kW applied over the last tick, as reported to the EM for its anti-windup.
-// While the output waits below the switch-on threshold (onPct, the regulator's
-// floor) the demand itself is reported, not 0: a 0 reads as "dimmer limiting"
+// While the output waits below the switch-on threshold (onPct, at the
+// regulator's cut-off) the demand itself is reported, not 0: a 0 reads as "dimmer limiting"
 // and holds the EM's integral down, so a surplus under ~300 W never reached the
 // threshold and was exported. Now the EM integrates up to it; at marginal
 // surplus the output cycles between off and the floor, using the surplus on

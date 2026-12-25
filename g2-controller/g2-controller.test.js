@@ -197,6 +197,20 @@ test("surplus: connected after 10 s of wanted diversion, released after 2 min wi
   assert.equal(h.g1(), false);
 });
 
+test("a trickle of diversion (0.01-0.04 kW) keeps the contactor in; exactly 0 releases it", function () {
+  const h = fresh();
+  h.tickW(10);
+  assert.equal(h.g1(), true);
+  for (let i = 0; i < 40; i++) {
+    h.setStatus(status({ want: [0.01, 0.02, 0.04, 0.03][i % 4] }));
+    h.tickW(1);
+  }
+  assert.equal(h.g1(), true, "160 s of trickle diversion: still connected");
+  h.setStatus(status({ want: 0 }));
+  h.tickW(32);
+  assert.equal(h.g1(), false);
+});
+
 test("surplus needs the EM link: em false counts as no surplus", function () {
   const h = fresh({ em: false });
   h.tickW(10);

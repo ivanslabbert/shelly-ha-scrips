@@ -428,18 +428,20 @@ test("first Light.Set always goes out, with toggle_after while on", function () 
   assert.equal(p.toggle_after, h.CONFIG.out.toggleAfterS);
 });
 
-test("light hysteresis at the cut-off", function () {
+test("light on at 1 % (brightness 25, the cut-off), off only when nothing is wanted", function () {
   const h = fresh();
-  h.state.u = 2;
+  h.state.u = 0.9;
   h.writeOutput();
   assert.equal(h.state.outOn, false);
-  h.state.u = 3;
+  h.state.u = 1;
   h.writeOutput();
   assert.equal(h.state.outOn, true);
-  h.state.u = 1.5;
+  assert.equal(h.lastCall("Light.Set").brightness, 25);
+  h.state.u = 0.2;
   h.writeOutput();
-  assert.equal(h.state.outOn, true);
-  h.state.u = 0.5;
+  assert.equal(h.state.outOn, true, "still on, below the cut-off (brightness 24: no power)");
+  assert.equal(h.lastCall("Light.Set").brightness, 24);
+  h.state.u = 0;
   h.writeOutput();
   assert.equal(h.state.outOn, false);
 });

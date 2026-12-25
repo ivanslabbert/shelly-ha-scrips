@@ -72,11 +72,15 @@ and R is 18 Ω per element (`amps.*`).
   actually applied, so it neither winds up against the 65 °C limit nor drops out when the temperature
   controller leads.
 - **Output:** `u` goes through the calibrated `out.curve`, then to `Light.Set` brightness. This corrects
-  for the regulator's non-linear response, its cut-off above 0 V, and saturation below 10 V. There's
-  on/off hysteresis at the cut-off (on at 3 %, off below 1 %).
-- **Below the floor:** 3 % (about 100 W of a 3.2 kW element) is the smallest output the regulator
-  can deliver. While the output waits below it, the dimmer reports the requested kW as applied, not
-  0, so the EM's integral can build up to the switch-on point.
+  for the regulator's non-linear response, its cut-off above 0 V, and saturation below 10 V.
+- **On/off:** the output switches on at 1 % (brightness 25, at the cut-off) and off only when
+  nothing is wanted (`u` = 0, as soon as the grid tips into import).
+  - Between brightness 24 (no power) and 28 (3 %, about 100 W of a 3.2 kW element) each whole step
+    is about 25 W, if the regulator conducts smoothly there. The recalibration with the new elements
+    will show this.
+  - Until 2026-12-25 the thresholds were 3 % on and 1 % off.
+- **Below the switch-on point:** while the output waits, the dimmer reports the requested kW as
+  applied, not 0, so the EM's integral can build up to the switch-on point.
   - Before 2026-12-25 it reported 0. The EM read that as limiting and held its integral down, so the
     output only switched on with about 250–350 W of export. Anything less was exported, and the
     output jumped between 0 and 28 %.

@@ -73,7 +73,7 @@ let CONFIG = {
     maxHystC: 2, // a geyser at its max is eligible again below max - maxHystC
   },
   surplus: {
-    onKw: 0.05,     // EM wants >= this (diversion kW) ...
+    onKw: 0.01,     // EM wants >= this (any diversion: it is exactly 0 while importing) ...
     onMs: 10000,    // ... for this long -> surplus
     offMs: 120000,  // below it this long -> no surplus (contactor saver)
   },

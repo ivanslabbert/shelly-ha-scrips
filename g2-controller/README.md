@@ -35,8 +35,9 @@ Priority runs top to bottom: min, then past, then idle/div/stag.
 **Surplus:**
 - The dimmer publishes `want`, the kW the EM's PI asks for. It is visible even with both contactors
   open.
-- Surplus is on once `want` ≥ 0.05 kW for 10 s. It is off after 2 min without, so passing clouds
-  don't cycle the contactors.
+- Surplus is on once `want` ≥ 0.01 kW for 10 s. That means any diversion: `want` is exactly 0 while
+  the grid imports.
+- Surplus is off after 2 min without, so passing clouds don't cycle the contactors.
 - Surplus needs the EM link (`em`).
 
 **Staggered mode:**
