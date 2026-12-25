@@ -361,6 +361,28 @@ test("geyser 1 can't be opened: no lockout, geyser 1 takes the solar, geyser 2 r
   safe(h);
 });
 
+test(".25 reboots (powers up OFF) while geyser 1 is wanted: ON re-sent within two ticks", function () {
+  const h = fresh();
+  h.tickW(20);
+  assert.equal(h.state.mode, "div");
+  const n = h.g1Sets().length;
+  h.setG1(false); // reboot: relay comes back off
+  h.tickW(2);
+  assert.equal(h.g1(), true);
+  assert.equal(h.g1Sets().length, n + 1, "one re-send, not a stream");
+});
+
+test("geyser 1 switched on in the app while geyser 2 heats: geyser 2 opens, OFF re-sent, then resumes", function () {
+  const h = inStagG2();
+  h.setG1(true);
+  h.tickW(2);
+  assert.equal(h.relay(), false, "interlock");
+  assert.equal(h.g1(), false, "OFF re-sent at once, not after 60 s");
+  h.tickW(16);
+  assert.equal(h.relay(), true, "geyser 2 back after a fresh OFF + read-back and its 60 s off time");
+  assert.equal(h.overlap(), true, "the app switch itself overlapped (outside the script's control)");
+});
+
 test("self-expiry order: geyser 2's ON always lapses before geyser 1's OFF", function () {
   const h = inStagG2();
   for (let i = 0; i < 100; i++) {

@@ -12,7 +12,7 @@ dimmer's current cap is the backstop if both are ever on.
 | Contactor | Driven by | Fail-safe |
 |---|---|---|
 | Geyser 2 | Local relay (NO) | Every ON carries `toggle_after: 120`, re-asserted every 30 s. Power-on default off. |
-| Geyser 1 | .25 over HTTP (NO, no script) | Every OFF carries `toggle_after: 300`, re-asserted every 60 s. Power-on default **on**. |
+| Geyser 1 | .25 over HTTP (NO) | Every OFF carries `toggle_after: 300`, re-asserted every 60 s. Power-on default **off**; [g1-boot](../g1-boot/) on .25 switches it on after a boot only if this script is dead. A read-back that disagrees with the last command is corrected on the next tick. |
 
 ## Heating scenarios
 
@@ -108,9 +108,11 @@ relay and for `force`.
 is the only protection against both being closed together. The dimmer's 18 A current cap is the
 backstop.
 
-The remaining gap is .25 rebooting while geyser 2 heats (a firmware update or crash; its power-on
-default is ON). Both can then be connected for up to about 10 s, until .24 sees the stale or ON
-reading and opens geyser 2. A whole-house power cut is not a risk: geyser 2's relay powers up off.
+**Reboots:** both relays power up off, so a reboot of either device can't connect both.
+- Until 2026-12-25, .25 powered up ON. A reboot (firmware update or crash) while geyser 2 heated could
+  connect both for up to about 10 s.
+- Now .25 powers up off, and [g1-boot](../g1-boot/) decides who switches geyser 1 back on.
+- What's left is manual switching in the Shelly app. The interlock opens geyser 2 within a tick.
 
 **Plumbing:** geyser 2 feeds geyser 1 (series), so geyser 2 is a pre-heater. Its 68 °C maximum
 doesn't reach the taps directly, but its weekly pasteurisation matters: a pre-heat tank sits in the

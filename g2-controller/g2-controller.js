@@ -6,9 +6,11 @@
 // ONE geyser is connected, switched break-before-make (>= 2 s apart):
 //   geyser 2: the local relay (contactor, normally open). Every ON carries
 //             toggle_after 120 s and is re-asserted every 30 s.
-//   geyser 1: its own Shelly (.25, no script) over HTTP. Normally-open
-//             contactor, power-on default ON. Every OFF carries toggle_after
-//             300 s and is re-asserted every 60 s.
+//   geyser 1: its own Shelly (.25) over HTTP. Normally-open contactor; the
+//             relay powers up OFF and its g1-boot script switches geyser 1 on
+//             only if this script is dead. Every OFF carries toggle_after 300 s
+//             and is re-asserted every 60 s; a read-back that disagrees with
+//             the last command is corrected on the next tick.
 //   If this script dies, geyser 2 drops (<= 120 s) well before geyser 1
 //   returns (>= 240 s after the last re-assert).
 //   Geyser 2 closes only after .25 has been READ BACK open, after the OFF was
@@ -466,6 +468,14 @@ function onG1Read(res, ec, em) {
   if (g && typeof g.output === "boolean") {
     state.g1Out = g.output;
     state.g1ReadMs = state.nowMs;
+    // .25 disagrees with a command acknowledged in an earlier tick (it rebooted
+    // - it powers up OFF - or was switched in the app): re-send next tick. Seen
+    // ON while it should be off restarts the off-period for the interlock.
+    if (state.g1Sent !== null && g.output !== state.g1Sent && !state.g1InFlight &&
+        state.nowMs > state.g1SentMs) {
+      if (g.output) state.g1OffSinceMs = -1;
+      state.g1Sent = null;
+    }
   }
 }
 

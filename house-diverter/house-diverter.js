@@ -121,9 +121,9 @@ let CONFIG = {
   },
 
   // ---- Contactors: polled alternately, one per tick --------------------------
-  // Geyser 1 contactor (.25, no script; .24 commands it). Normally-open contacts,
-  // so its power-on default is ON and every OFF carries toggle_after: unknown ->
-  // assume connected.
+  // Geyser 1 contactor (.25; .24 commands it, its g1-boot script switches it on
+  // if .24 is dead). Every OFF carries toggle_after: unknown -> assume connected
+  // (the conservative choice for the current cap).
   g1: {
     enabled: true,
     url: "http://192.168.1.25/rpc/Switch.GetStatus?id=0",
@@ -229,7 +229,7 @@ let state = {
   pastActive: false,
 
   // contactors (read from their Shellys)
-  g1On: true,        // unknown -> connected (power-on default of the NO contactor)
+  g1On: true,        // unknown -> connected (conservative for the current cap)
   g1Ms: -100000000,
   g1Fails: 0,
   g2On: false,

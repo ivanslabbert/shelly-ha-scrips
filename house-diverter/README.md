@@ -131,8 +131,8 @@ script's status endpoint (`g1`, `g2`, `need`, `src`, `u`, `uDiv`, `tEst`, `sp`, 
 `tG2`). The dimmer
 polls one contactor per tick, so each is read every 4 s:
 
-- `g1.url`: .25 `Switch.GetStatus`. Unknown for 15 s → **assumed connected** (that contactor's
-  power-on default); `g1` fault after 3 failures.
+- `g1.url`: .25 `Switch.GetStatus`. Unknown for 15 s → **assumed connected** (conservative for the
+  current cap); `g1` fault after 3 failures.
 - `g2.url`: .24 `/script/1/status` `{output, force}`. Unknown for 15 s → assumed off for the power
   calculation, but **connected for the current cap** (see above); `g2` fault.
 - Geyser 2's tank temperature (`temperature:101`) is published as `tG2`. If it's missing, the
