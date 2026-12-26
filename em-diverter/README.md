@@ -70,6 +70,22 @@ Simulated on the recorded clouds:
 | Avoidable export / import, 11:15 | 84 / 91 W | 89 / 67 W |
 | Avoidable export / import, 09:49 | 61 / 37 W | 63 / 28 W |
 
+**Live test (17:32–17:43, geyser 2, simulated surplus):**
+- **Method:** with PV too low for a natural test, the setpoint `spKw` was set to +2.6 kW (a simulated surplus) and stepped between 2.6 and 1.6 kW every 30 s. Lowering it acts like PV falling or load rising, so the loop has to cut back; raising it, the loop has to take up surplus.
+- **Runs:** three cycles with the old gains, and six with the new ones, in two blocks either side of the old ones. Two steps disturbed by a house load were left out.
+- **Results:** time until the error stays within 0.1 kW, and excess energy per 1 kW step:
+
+| | Cut-back | Take-up |
+|---|---|---|
+| Old gains (symmetric 0.3 / 0.2) | 13.5 s, 1.3 Wh | 13.3 s, 1.3 Wh |
+| New gains (0.4 / 0.3 importing) | **8.3 s, 0.9 Wh** | 12.0 s, 1.3 Wh |
+| Model, new gains | 7.8 s, 1.0 Wh | 12.7 s, 1.5 Wh |
+
+- **Findings:**
+  - The old loop was symmetric.
+  - The new one cuts back about 5 s sooner.
+  - Overshoot stayed ≤ 64 W.
+
 **Stability:**
 - Stable at the measured curve gain (about 0.87) and at 1.0 after recalibration.
 - If the gain were 50 % high and the loop 1 s slower, it would wobble by about 200 W. The symmetric settings don't.
