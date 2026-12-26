@@ -44,7 +44,17 @@ plus a watchdog schedule `0 */5 * * * *` → `Script.Start {"id":2}`. The old `S
 |---|---|---|
 | Old: `kp` 0.2, `ki` 0.04, 2 s | 166 / 81 W | ~67 s |
 | Retune only: `kp` 0.2, `ki` 0.15 | 55 / 53 W | ~14 s |
-| **Now:** `kp` 0.3, `ki` 0.2, 1 s PI tick, dimmer applies on arrival (transition stays 0.5 s, the firmware minimum) | see below | ~12 s |
+| **Now:** `kp` 0.3, `ki` 0.2, 1 s PI tick, dimmer applies on arrival (transition stays 0.5 s, the firmware minimum) | 44 / 38 W | ~12 s |
+
+**Live check (11:15–11:25, geyser 2 connected, surplus swinging −2.5 to +3.5 kW at ~210 W/s):**
+
+| | Avoidable export / import |
+|---|---|
+| Measured with the new loop | 94 / 102 W |
+| Model, new settings | 84 / 91 W |
+| Model, old settings on the same clouds | 224 / 188 W |
+
+The new loop roughly halves the avoidable export and import, and the measurement agrees with the model.
 
 **Robustness:** the current settings stay non-oscillatory (overshoot ≤ 80 W) with the curve's gain
 50 % off plus 1 s of extra delay. Higher gains save only 10–15 W more and oscillate in that case.
