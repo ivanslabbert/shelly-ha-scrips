@@ -45,14 +45,13 @@ test("output and integral are clamped at the connected kW the dimmer reports", f
   assert.ok(h.state.i <= 3.76);
 });
 
-test("anti-windup: when the dimmer applies nothing (65 °C limit), the integral comes down", function () {
+test("anti-windup: when the dimmer applies nothing (65 °C limit), the output stays near the surplus, not the max", function () {
   const h = fresh();
-  h.setGrid(-1500);
-  h.run(40);
-  assert.ok(h.state.i > 1);
-  h.setDimmer(function () { return { code: 200, body: JSON.stringify({ applied: 0, max: 1.88 }) }; });
-  h.run(40); // still exporting, but the dimmer refuses
-  assert.ok(h.state.i < 0.6, "integral tracked down to " + h.state.i);
+  h.setDimmer(function () { return { code: 200, body: JSON.stringify({ applied: 0, max: 3.2 }) }; });
+  h.setGrid(-1500); // exporting 1.5 kW, the dimmer refuses throughout
+  h.run(120);
+  assert.ok(h.state.out < 1.7, "bounded by the 1.5 kW surplus, not the 3.2 kW max: " + h.state.out.toFixed(2));
+  assert.ok(h.state.out > 1.0, "ready to apply about the surplus when released: " + h.state.out.toFixed(2));
 });
 
 test("bumpless: when the dimmer applies more (temperature leads), the integral follows up", function () {
@@ -69,10 +68,10 @@ test("a silent dimmer: output 0, integral reset, link fault after 60 s, keeps pr
   h.run(20);
   assert.ok(h.state.i > 0);
   h.setDimmer(function () { return null; }); // timeouts
-  h.run(4);
+  h.run(7); // 6 missed replies (6 s)
   assert.equal(h.state.i, 0);
   assert.equal(h.state.out, 0);
-  h.run(30);
+  h.run(60);
   assert.equal(h.state.faultText, "link");
   const n = h.calls.filter((c) => c.method === "HTTP.GET").length;
   h.run(3);
@@ -86,7 +85,7 @@ test("a silent dimmer: output 0, integral reset, link fault after 60 s, keeps pr
 test("a missing meter: output 0 and a meter fault", function () {
   const h = fresh();
   h.clearMeter();
-  h.run(35);
+  h.run(65);
   assert.equal(h.state.out, 0);
   assert.equal(h.state.faultText, "meter");
 });
@@ -97,7 +96,7 @@ test("faults and the wanted kW are published to virtual components", function ()
   h.run(10);
   assert.ok(h.calls.some((c) => c.method === "Number.Set" && c.params.id === 200));
   h.clearMeter();
-  h.run(40);
+  h.run(70);
   assert.ok(h.calls.some((c) => c.method === "Boolean.Set" && c.params.value === true));
   assert.ok(h.calls.some((c) => c.method === "Text.Set" && c.params.value === "meter"));
 });
@@ -136,12 +135,13 @@ function closedLoop(houseOpts) {
   hd.state.tEst = 60; // hot: temperature controller idle, diversion only
   hd.state.g1Kwh = 5;
   const plant = { base: 0.4, solar: 1.6 };
+  let clock = 0;
   const step = function (n) {
     for (let i = 0; i < n; i++) {
       const drawn = hd.state.outOn ? hd.state.u / 100 * hd.connectedKw() : 0;
       em.setGrid((plant.base - plant.solar + drawn) * 1000);
-      em.step();   // sends the request to the dimmer (wired below)
-      hd.step();
+      em.step();   // 1 s: sends the request to the dimmer (wired below), applied at once
+      if (++clock % 2 === 0) hd.step(); // the dimmer's own tick is 2 s
     }
   };
   em.setDimmer(function (kw) {
@@ -153,31 +153,31 @@ function closedLoop(houseOpts) {
 
 test("closed loop: 1.2 kW surplus is soaked up and grid settles near 0", function () {
   const L = closedLoop();
-  L.step(90); // 3 min
+  L.step(180); // 3 min
   const grid = L.em.state.gridKw;
   near(grid, 0, 0.08, "grid kW");
   near(L.hd.state.u / 100 * L.hd.CONFIG.g1Kw, 1.2, 0.1, "geyser 1 takes the surplus");
 });
 
-test("closed loop: 65 °C limit stops heating without EM windup; release resumes fast", function () {
+test("closed loop: 65 °C limit stops heating without EM windup; release resumes at once", function () {
   const L = closedLoop();
-  L.step(90);
+  L.step(180);
   L.hd.state.tEst = 65.5; // limit hits
-  L.step(60);
+  L.step(120);
   assert.equal(L.hd.state.src, "hot");
-  assert.ok(L.em.state.i < 0.5, "EM integral did not wind up: " + L.em.state.i);
-  L.hd.state.tEst = 62; // released
-  L.step(60);
-  near(L.em.state.gridKw, 0, 0.1, "back to soaking the surplus");
+  assert.ok(L.em.state.out < 1.2 + 0.25, "EM held near the 1.2 kW surplus, not the max: " + L.em.state.out.toFixed(2));
+  L.hd.state.tEst = 62; // released: the held output goes in at once, the rest within ~13 s
+  L.step(15);
+  near(L.em.state.gridKw, 0, 0.15, "soaking the surplus within 15 s (was ~60 s)");
 });
 
 test("closed loop: sun gone -> diversion falls to 0 within 45 s", function () {
   const L = closedLoop();
-  L.step(90);
+  L.step(180);
   L.plant.solar = 0;
-  L.step(5);
+  L.step(10);
   assert.ok(L.hd.state.uDiv < 40, "most of it gone within 10 s: " + L.hd.state.uDiv);
-  L.step(18);
+  L.step(35);
   assert.equal(L.hd.state.uDiv, 0);
 });
 
@@ -208,6 +208,7 @@ function loadLoop(both, solarKw) {
   hd.state.g1Kwh = 5;
   hd.state.g2Ms = 0;
   const plant = { base: 0.4, solar: solarKw, grid: [] };
+  let clock = 0;
   const step = function (n) {
     for (let i = 0; i < n; i++) {
       const l = hd.callsOf("Light.Set").length ? hd.lastCall("Light.Set") : { on: false };
@@ -217,7 +218,7 @@ function loadLoop(both, solarKw) {
       plant.grid.push(g);
       em.setGrid(g * 1000);
       em.step();
-      hd.step();
+      if (++clock % 2 === 0) hd.step();
     }
   };
   em.setDimmer(function (kw) { return { code: 200, body: JSON.stringify(hd.sendDiv(kw)) }; });
@@ -237,8 +238,8 @@ function settled(L, n) {
 for (const kw of [0.06, 0.15, 0.25]) {
   test("small surplus " + kw + " kW (below the regulator floor): used on average, not exported", function () {
     const L = loadLoop(false, 0.4 + kw);
-    L.step(600); // 20 min
-    const g = L.plant.grid.slice(-300);
+    L.step(1200); // 20 min
+    const g = L.plant.grid.slice(-600);
     const mean = g.reduce((a, b) => a + b, 0) / g.length;
     assert.ok(mean > -0.4 * kw, "mean grid " + mean.toFixed(3) + " kW with " + kw + " kW surplus");
     assert.ok(mean < 0.05, "no net import: " + mean.toFixed(3) + " kW");
@@ -250,8 +251,8 @@ for (const both of [false, true]) {
 
   test("tuning " + label + ": 2 kW surplus soaked, grid settles near 0 without hunting", function () {
     const L = loadLoop(both, 2.4);
-    L.step(150); // 5 min
-    const r = settled(L, 60);
+    L.step(300); // 5 min
+    const r = settled(L, 120);
     near(r.mean, 0, 0.08, "grid mean kW");
     assert.ok(r.dev < 0.2, "grid ripple " + r.dev.toFixed(3) + " kW");
     assert.equal(L.hd.connectedKw(), both ? L.hd.CONFIG.g1Kw + L.hd.CONFIG.g2Kw : L.hd.CONFIG.g1Kw);
@@ -259,18 +260,18 @@ for (const both of [false, true]) {
 
   test("tuning " + label + ": step changes in surplus settle within 2 min", function () {
     const L = loadLoop(both, 1.4);
-    L.step(120);
+    L.step(240);
     L.plant.solar = 2.6; // cloud clears
-    L.step(60);
-    near(settled(L, 15).mean, 0, 0.1, "after +1.2 kW");
+    L.step(120);
+    near(settled(L, 30).mean, 0, 0.1, "after +1.2 kW");
     L.plant.solar = 1.0; // cloud
-    L.step(60);
-    near(settled(L, 15).mean, 0, 0.1, "after -1.6 kW");
+    L.step(120);
+    near(settled(L, 30).mean, 0, 0.1, "after -1.6 kW");
   });
 
   test("tuning " + label + ": surplus above what can be delivered -> no windup, current <= 18 A", function () {
     const L = loadLoop(both, 5.0);
-    L.step(150);
+    L.step(300);
     const hd = L.hd;
     const a = hd.CONFIG.amps;
     const iFull = 240 * ((hd.state.g1On ? 1 / a.g1Ohm : 0) + (hd.state.g2On ? 1 / a.g2Ohm : 0));
@@ -278,7 +279,7 @@ for (const both of [false, true]) {
     const maxKw = hd.connectedKw() * hd.state.cap / 100;
     assert.ok(L.em.state.i <= maxKw + 1e-6, "EM integral " + L.em.state.i.toFixed(2) + " <= deliverable " + maxKw.toFixed(2));
     L.plant.solar = 0; // sun gone
-    L.step(25);
+    L.step(50);
     assert.ok(L.hd.state.uDiv < 5, "falls away fast: " + L.hd.state.uDiv);
   });
 }

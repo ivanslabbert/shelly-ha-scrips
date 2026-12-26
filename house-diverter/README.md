@@ -24,7 +24,7 @@ regulator.
 | Sensors | Two DS18B20s on the add-on, each clamped to a tank's brass outlet fitting: `temperature:100` geyser 1, `temperature:101` geyser 2 |
 | Elements | New geysers 2026-12-25, **3 kW each** (~18 Ω): measured 3.2 kW (geyser 1) and 3.15 kW (geyser 2) at ~240 V |
 | Circuit | The regulator is on a **20 A circuit: never above 18 A** (see the current limit below) |
-| Diversion | The PI runs on the EM Gen3 (.21, [em-diverter](../em-diverter/)). Every 2 s it calls `GET /script/1/div?kw=<kW>`, and gets back `{applied, max}` for its anti-windup. |
+| Diversion | The PI runs on the EM Gen3 (.21, [em-diverter](../em-diverter/)). Every 1 s it calls `GET /script/1/div?kw=<kW>`, and gets back `{applied, max}` for its anti-windup. The dimmer applies the command **on arrival**, not on its next 2 s tick. |
 | Geyser 1 | Contactor on a 1 Mini Gen3 (.25, no script), read over HTTP (switched by .24) |
 | Geyser 2 | Contactor on a 1 Mini Gen3 (.24, the staging controller), read from its status endpoint |
 | Flat watch | The flat controller's script on .22, polled every 60 s |
@@ -195,7 +195,7 @@ Status JSON (read by the flat controller): `http://192.168.1.23/script/1/status`
 ## Install
 
 1. Create the virtual components above (`Virtual.Add`) and `group:200`.
-2. `Light.SetConfig`: `transition_duration: 0.5`, `initial_state: "off"`. Keep `range_map` at `[0,100]`.
+2. `Light.SetConfig`: `transition_duration: 0.5` (each `Light.Set` also sends `out.transitionS`; the firmware rejects anything below 0.5 s), `initial_state: "off"`. Keep `range_map` at `[0,100]`.
 3. Run the calibration sweep (below) and paste the result into `out.curve`.
 4. Deploy: `node tools/deploy.js 192.168.1.23 house-diverter/house-diverter.js house-diverter`.
 5. Add the watchdog schedule:

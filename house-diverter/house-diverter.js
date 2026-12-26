@@ -160,7 +160,7 @@ let CONFIG = {
     offPct: 0,        // ... and off at demand <= offPct (0: only when nothing is wanted)
     minStep: 0.5,     // brightness change needed to send a new Light.Set
     wholeSteps: true,  // fw 2.0.3 silently IGNORES fractional brightness: round
-    transitionS: 0.5,
+    transitionS: 0.5,  // firmware minimum (Light.Set rejects < 0.5 s with -103)
     toggleAfterS: 120, // light self-drops if not re-asserted (dead script)
     reassertMs: 30000,
   },
@@ -778,6 +778,11 @@ function onDiv(req, res) {
     state.divKw = kw > 0 ? kw : 0;
     state.divTs = state.nowMs;
     state.divFresh = true;
+    // Apply at once (not on the next 2 s tick): up to 2 s less loop delay.
+    if (state.ticks > 0) {
+      control(0);
+      writeOutput();
+    }
   }
   res.code = 200;
   res.headers = [["Content-Type", "application/json"]];

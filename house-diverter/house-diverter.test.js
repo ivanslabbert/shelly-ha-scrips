@@ -136,6 +136,20 @@ test("while temp leads, the endpoint reports the applied kW (for the EM's tracki
   assert.equal(r.max, 1.88);
 });
 
+test("a diversion command is applied on arrival, not on the next tick", function () {
+  const h = fresh("12:00");
+  hot(h);
+  h.setDiv(0.2);
+  h.run(3);
+  const n = h.callsOf("Light.Set").length;
+  const before = h.lastCall("Light.Set").brightness;
+  const r = h.sendDiv(1.0); // between ticks
+  assert.equal(h.callsOf("Light.Set").length, n + 1, "Light.Set sent from the div handler");
+  assert.ok(h.lastCall("Light.Set").brightness > before);
+  near(r.applied, 1.0, 0.001, "the reply describes the command just applied");
+  assert.ok(h.lastCall("Light.Set").transition_duration >= 0.5, "firmware rejects transitions < 0.5 s");
+});
+
 test("no windup: after a sunny spell, import pulls the output down fast", function () {
   const h = fresh("12:00");
   hot(h);

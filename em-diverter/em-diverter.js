@@ -4,7 +4,7 @@
 // 0-10V dimmer) to divert a number of kW into the house geysers. The loop runs
 // here, next to the meter: grid power is read locally (em1:0), unsmoothed.
 //
-//   every 2 s:  grid (local) -> PI -> wanted diversion kW
+//   every 1 s:  grid (local, refreshed every 1 s) -> PI -> wanted diversion kW
 //               -> GET http://<dimmer>/script/1/div?kw=<kW>
 //               <- {applied, max}  (kW actually applied, connected element kW)
 //
@@ -30,8 +30,12 @@ let CONFIG = {
   scale: 1.0,      // -1 flips CT polarity
   spKw: 0.0,       // target grid kW (0.1 = keep ~100 W import margin)
 
-  kp: 0.2,         // kW diverted per kW of grid error
-  ki: 0.04,        // kW per kW per second
+  // Tuned 2026-12-26 on a recorded partly-cloudy morning (replayed through a
+  // loop model that reproduced the measured losses): settles a step in ~12 s
+  // (was ~67 s with 0.2 / 0.04 every 2 s), robust to a 50 % curve error plus
+  // 1 s extra delay. The dimmer applies each command on arrival.
+  kp: 0.3,         // kW diverted per kW of grid error
+  ki: 0.2,         // kW per kW per second
   trackS: 5,       // back-calculation time constant towards the applied kW
   trackTolKw: 0.05, // ignore applied-vs-command differences below this (rounding)
   maxKwDefault: 3.2, // connected element kW until the dimmer reports it (3 kW elements)
@@ -40,13 +44,15 @@ let CONFIG = {
     url: "http://192.168.1.23/script/1/div?kw=",
     timeoutS: 2,
   },
-  sampleMs: 2000,
+  sampleMs: 1000,
+  linkMisses: 6,   // consecutive missed replies (s) before the link counts as down
 
   vc: { enabled: true, fault: 200, text: 200, kw: 200 },
   faultDelayMs: 60000,
 
   debug: true,
-  logEveryTicks: 5,
+  logEveryTicks: 10,
+  kwPublishMs: 5000, // number:200 (wanted kW) at most this often
 };
 // ===========================================================================
 
@@ -66,7 +72,7 @@ let state = {
   reqMs: 0,
   miscInFlight: false,
   miscReqMs: 0,
-  pub: { fault: null, text: null, kw: null },
+  pub: { fault: null, text: null, kw: null, kwMs: -100000000 },
   since: { link: -1, meter: -1 },
   faultText: "OK",
 };
@@ -82,7 +88,7 @@ function clamp(x, lo, hi) {
 }
 
 function linkUp() {
-  return state.linkFails < 3;
+  return state.linkFails < CONFIG.linkMisses;
 }
 
 // One PI step. e = grid error in kW (positive = exporting = divert more).
@@ -186,7 +192,11 @@ function publish() {
   if (p.fault !== fault) { p.fault = fault; vcSet("Boolean.Set", v.fault, fault); return; }
   if (p.text !== state.faultText) { p.text = state.faultText; vcSet("Text.Set", v.text, state.faultText); return; }
   let kw = Math.round(state.out * 10) / 10;
-  if (p.kw !== kw) { p.kw = kw; vcSet("Number.Set", v.kw, kw); }
+  if (p.kw !== kw && state.nowMs - p.kwMs >= CONFIG.kwPublishMs) {
+    p.kw = kw;
+    p.kwMs = state.nowMs;
+    vcSet("Number.Set", v.kw, kw);
+  }
 }
 
 function step() {

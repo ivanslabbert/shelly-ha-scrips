@@ -5,23 +5,49 @@ holds grid power at 0 kW by telling the [house-diverter](../house-diverter/) on 
 (.23) how many **kW** to divert into the house geysers.
 
 ```
-every 2 s:  em1:0 (local, unsmoothed) -> PI -> wanted kW
+every 1 s:  em1:0 (local, refreshed every 1 s) -> PI -> wanted kW
             GET http://192.168.1.23/script/1/div?kw=<kW>
             <- {"applied": <kW actually applied>, "max": <kW deliverable within 18 A>}
 ```
 
 | | |
 |---|---|
-| PI | `kp` 0.2 kW/kW, `ki` 0.04 kW/kW/s. Output 0 to `max`, with clamping anti-windup at both ends. |
-| Units | **kW**, not %. The dimmer converts kW to a percentage of whatever is connected (3.2 kW, or 6.35 kW if both are on), so the loop gain is the same either way and needs no retuning. `max` is the deliverable kW after the dimmer's 18 A current cap (about 2.6 kW with both), so the integral can't wind up against it. Closed-loop tests at both loads use the real whole-step brightness: settles in about 1 min, ripple ±50 W (one element) and ±110 W (both). |
-| Tracking | Back-calculation towards the dimmer's **applied** kW, but only when that figure is clearly outside the last two commands. The reply describes the dimmer's last tick, which used an older command. **Below both:** the dimmer is limiting (65 °C maximum), so the integral comes down and there's no windup. **Above both:** the dimmer's temperature controller leads, so the integral follows up and the handover is bumpless. |
-| Dimmer silent | After 3 missed replies, the output goes to 0 and the integral resets. It keeps sending every tick, and the dimmer treats a silent EM as "no diversion". |
-| Faults | `boolean:200` Solar diverter fault; `text:200` `OK`, `link` (dimmer not answering for 60 s) or `meter` (no `em1:0`); `number:200` wanted diversion kW; all in `group:200`. |
+| PI | `kp` 0.3 kW/kW, `ki` 0.2 kW/kW/s, every 1 s. Output 0 to `max`, with clamping anti-windup at both ends. See [Tuning](#tuning-2026-12-26). |
+| Units | **kW**, not %. The dimmer converts kW to a percentage of whatever is connected (3.2 kW, or 6.35 kW if both are on), so the loop gain is the same either way and needs no retuning. `max` is the deliverable kW after the dimmer's 18 A current cap (about 2.6 kW with both), so the integral can't wind up against it. Closed-loop tests at both loads use the real whole-step brightness. |
+| Tracking | Back-calculation towards the dimmer's **applied** kW, but only when that figure is clearly outside the last two commands. Since the dimmer applies on arrival, the reply describes the command just sent; the window still covers the one before. **Below both:** the dimmer is limiting (65 °C maximum, or nothing connected). The output then settles near the actual surplus, not the maximum, so it's ready to resume at about the right level. With the old low `ki` it decayed to almost 0. **Above both:** the dimmer's temperature controller leads, so the integral follows up and the handover is bumpless. |
+| Dimmer silent | After 6 missed replies (6 s), the output goes to 0 and the integral resets. It keeps sending every tick, and the dimmer treats a silent EM as "no diversion". |
+| Faults | `boolean:200` Solar diverter fault; `text:200` `OK`, `link` (dimmer not answering for 60 s) or `meter` (no `em1:0`); `number:200` wanted diversion kW (at most every 5 s); all in `group:200`. |
 | Limits | 1 timer; at most 2 RPC calls in flight (dimmer GET, plus one virtual-component write). About 3 KB of script memory. |
 
 Deploy: `node tools/deploy.js 192.168.1.21 em-diverter/em-diverter.js em-diverter` (script id 2),
 plus a watchdog schedule `0 */5 * * * *` → `Script.Start {"id":2}`. The old `Soler Diverter PID`
 (id 1) stays disabled.
+
+## Tuning (2026-12-26)
+
+**Method:**
+- On a partly cloudy morning, the grid, the light brightness and the controller were recorded at
+  4 Hz for 5 minutes.
+- A brightness change shows on the meter within 0.5–1 s, so the loop's dead time was almost all
+  software:
+  - the 2 s PI tick
+  - up to 2 s waiting for the dimmer's tick
+  - the 0.5 s light transition
+  - the meter's 1 s average
+- The recorded surplus was replayed through a loop model. With the old settings it predicted
+  166 W of avoidable export and 81 W of avoidable import on average; the recording showed 164 W and
+  99 W.
+
+**Results on the recorded clouds:**
+
+| | Avoidable export / import | Step settles in |
+|---|---|---|
+| Old: `kp` 0.2, `ki` 0.04, 2 s | 166 / 81 W | ~67 s |
+| Retune only: `kp` 0.2, `ki` 0.15 | 55 / 53 W | ~14 s |
+| **Now:** `kp` 0.3, `ki` 0.2, 1 s PI tick, dimmer applies on arrival (transition stays 0.5 s, the firmware minimum) | see below | ~12 s |
+
+**Robustness:** the current settings stay non-oscillatory (overshoot ≤ 80 W) with the curve's gain
+50 % off plus 1 s of extra delay. Higher gains save only 10–15 W more and oscillate in that case.
 
 Tests: [em-diverter.test.js](em-diverter.test.js) uses [harness.js](harness.js). It covers the PI,
 clamping, both tracking directions, a silent dimmer, a missing meter, faults, and RPC limits. It also
