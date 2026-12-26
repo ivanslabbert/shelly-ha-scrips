@@ -12,7 +12,7 @@ every 1 s:  em1:0 (local, refreshed every 1 s) -> PI -> wanted kW
 
 | | |
 |---|---|
-| PI | `kp` 0.3 kW/kW, `ki` 0.2 kW/kW/s, every 1 s. Output 0 to `max`, with clamping anti-windup at both ends. See [Tuning](#tuning-2026-12-26). |
+| PI | `kp` 0.3 kW/kW, `ki` 0.2 kW/kW/s, every 1 s. **While importing** it cuts back harder: `kpImport` 0.4, `kiImport` 0.3, because import costs more than export earns. Output 0 to `max`, with clamping anti-windup at both ends. See [Tuning](#tuning-2026-12-26). |
 | Units | **kW**, not %. The dimmer converts kW to a percentage of whatever is connected (3.2 kW, or 6.35 kW if both are on), so the loop gain is the same either way and needs no retuning. `max` is the deliverable kW after the dimmer's 18 A current cap (about 2.6 kW with both), so the integral can't wind up against it. Closed-loop tests at both loads use the real whole-step brightness. |
 | Tracking | Back-calculation towards the dimmer's **applied** kW, but only when that figure is clearly outside the last two commands. Since the dimmer applies on arrival, the reply describes the command just sent; the window still covers the one before. **Below both:** the dimmer is limiting (65 °C maximum, or nothing connected). The output then settles near the actual surplus, not the maximum, so it's ready to resume at about the right level. With the old low `ki` it decayed to almost 0. **Above both:** the dimmer's temperature controller leads, so the integral follows up and the handover is bumpless. |
 | Dimmer silent | After 6 missed replies (6 s), the output goes to 0 and the integral resets. It keeps sending every tick, and the dimmer treats a silent EM as "no diversion". |
@@ -55,6 +55,24 @@ plus a watchdog schedule `0 */5 * * * *` → `Script.Start {"id":2}`. The old `S
 | Model, old settings on the same clouds | 224 / 188 W |
 
 The new loop roughly halves the avoidable export and import, and the measurement agrees with the model.
+
+**Faster cut-back (added the same day):**
+- **The loop was already symmetric.** The code has no rate limit, and the integral can't build up beyond the element's kW. The regulator also follows a brightness decrease at least as fast as an increase.
+- **Most import is unavoidable.** In the 09:49 and 11:15 recordings, 93 % and 87 % of the imported energy came while the diverter was already at 0. That is house load above PV, and no controller can cut it.
+- **Cutting back harder trims the rest.** Higher gains apply only while importing.
+
+Simulated on the recorded clouds:
+
+| | Now, symmetric | Faster cut-back (0.4 / 0.3 importing) |
+|---|---|---|
+| 1 kW import step settles in | ~13 s | ~8 s |
+| 1 kW export step settles in | ~13 s | ~13 s |
+| Avoidable export / import, 11:15 | 84 / 91 W | 89 / 67 W |
+| Avoidable export / import, 09:49 | 61 / 37 W | 63 / 28 W |
+
+**Stability:**
+- Stable at the measured curve gain (about 0.87) and at 1.0 after recalibration.
+- If the gain were 50 % high and the loop 1 s slower, it would wobble by about 200 W. The symmetric settings don't.
 
 **Robustness:** the current settings stay non-oscillatory (overshoot ≤ 80 W) with the curve's gain
 50 % off plus 1 s of extra delay. Higher gains save only 10–15 W more and oscillate in that case.

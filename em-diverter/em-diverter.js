@@ -34,8 +34,13 @@ let CONFIG = {
   // loop model that reproduced the measured losses): settles a step in ~12 s
   // (was ~67 s with 0.2 / 0.04 every 2 s), robust to a 50 % curve error plus
   // 1 s extra delay. The dimmer applies each command on arrival.
-  kp: 0.3,         // kW diverted per kW of grid error
-  ki: 0.2,         // kW per kW per second
+  kp: 0.3,         // kW diverted per kW of grid error (exporting)
+  ki: 0.2,         // kW per kW per second (exporting)
+  // While importing, cut back harder than we build up: import costs more than
+  // export earns. Model: a 1 kW import step settles in ~8 s instead of ~13 s,
+  // stable at the measured curve gain (~0.87) and at 1.0 after recalibration.
+  kpImport: 0.4,
+  kiImport: 0.3,
   trackS: 5,       // back-calculation time constant towards the applied kW
   trackTolKw: 0.05, // ignore applied-vs-command differences below this (rounding)
   maxKwDefault: 3.2, // connected element kW until the dimmer reports it (3 kW elements)
@@ -92,11 +97,14 @@ function linkUp() {
 }
 
 // One PI step. e = grid error in kW (positive = exporting = divert more).
+// Importing (e < 0) uses the faster cut-back gains; both terms are 0 at e = 0,
+// so switching gains is bumpless.
 // Clamping anti-windup at 0 and maxKw, then back-calculation towards applied.
 function piStep(e, dt) {
   let max = state.maxKw > 0 ? state.maxKw : CONFIG.maxKwDefault;
-  let P = CONFIG.kp * e;
-  let iNew = state.i + CONFIG.ki * e * dt;
+  let imp = e < 0;
+  let P = (imp ? CONFIG.kpImport : CONFIG.kp) * e;
+  let iNew = state.i + (imp ? CONFIG.kiImport : CONFIG.ki) * e * dt;
   if (e > 0 && P + iNew > max) iNew = Math.max(state.i, max - P);
   iNew = clamp(iNew, 0, max);
   let out = clamp(P + iNew, 0, max);

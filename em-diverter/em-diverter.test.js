@@ -283,3 +283,35 @@ for (const both of [false, true]) {
     assert.ok(L.hd.state.uDiv < 5, "falls away fast: " + L.hd.state.uDiv);
   });
 }
+
+// Import costs more than export earns: the loop cuts back harder than it builds
+// up (kpImport/kiImport). 1 kW steps from 1.5 kW diverting on one element.
+function settleS(L, from) {
+  const g = L.plant.grid.slice(from);
+  let last = -1;
+  for (let k = 0; k < g.length; k++) if (Math.abs(g[k]) > 0.1) last = k;
+  return last + 1;
+}
+
+test("faster cut-back: a 1 kW cloud is cut back within 9 s, sooner than the same surplus is taken up", function () {
+  const L = loadLoop(false, 1.9);
+  L.step(240);
+  let n = L.plant.grid.length;
+  L.plant.solar = 0.9; // cloud: 1 kW import until cut back
+  L.step(60);
+  const cut = settleS(L, n);
+  n = L.plant.grid.length;
+  L.plant.solar = 1.9; // cloud clears: 1 kW export until taken up
+  L.step(60);
+  const take = settleS(L, n);
+  assert.ok(cut <= 9, "import within 0.1 kW after " + cut + " s");
+  assert.ok(cut < take, "cut back in " + cut + " s, taken up in " + take + " s");
+});
+
+test("faster cut-back gains apply only while importing", function () {
+  const a = fresh(); a.setGrid(-1000); a.run(1); // exporting 1 kW
+  const b = fresh(); b.state.i = 2.0; b.state.out = 2.0; b.state.out1 = 2.0; b.state.applied = 2.0;
+  b.setGrid(1000); b.run(1);                    // importing 1 kW from 2 kW diverted
+  near(a.state.out, a.CONFIG.kp * 1 + a.CONFIG.ki * 1, 1e-9, "export step");
+  near(b.state.out, 2.0 - b.CONFIG.kpImport * 1 - b.CONFIG.kiImport * 1, 1e-9, "import step");
+});
