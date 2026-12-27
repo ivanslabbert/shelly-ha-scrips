@@ -56,7 +56,7 @@ test("anti-windup: when the dimmer applies nothing (65 °C limit), the output st
 
 test("bumpless: when the dimmer applies more (temperature leads), the integral follows up", function () {
   const h = fresh();
-  h.setGrid(0); // grid at setpoint
+  h.setGrid(h.CONFIG.spKw * 1000); // grid at setpoint
   h.setDimmer(function () { return { code: 200, body: JSON.stringify({ applied: 1.0, max: 1.88 }) }; });
   h.run(30);
   near(h.state.out, 1.0, 0.05, "ready to take over at the applied level");
@@ -168,7 +168,7 @@ test("closed loop: 65 °C limit stops heating without EM windup; release resumes
   assert.ok(L.em.state.out < 1.2 + 0.25, "EM held near the 1.2 kW surplus, not the max: " + L.em.state.out.toFixed(2));
   L.hd.state.tEst = 62; // released: the held output goes in at once, the rest within ~13 s
   L.step(15);
-  near(L.em.state.gridKw, 0, 0.15, "soaking the surplus within 15 s (was ~60 s)");
+  near(L.em.state.gridKw, L.em.CONFIG.spKw, 0.15, "soaking the surplus within 15 s (was ~60 s)");
 });
 
 test("closed loop: sun gone -> diversion falls to 0 within 45 s", function () {
@@ -238,6 +238,7 @@ function settled(L, n) {
 for (const kw of [0.06, 0.15, 0.25]) {
   test("small surplus " + kw + " kW (below the regulator floor): used on average, not exported", function () {
     const L = loadLoop(false, 0.4 + kw);
+    L.em.CONFIG.spKw = 0; // the floor mechanism itself, without the export bias
     L.step(1200); // 20 min
     const g = L.plant.grid.slice(-600);
     const mean = g.reduce((a, b) => a + b, 0) / g.length;
@@ -309,9 +310,18 @@ test("faster cut-back: a 1 kW cloud is cut back within 9 s, sooner than the same
 });
 
 test("faster cut-back gains apply only while importing", function () {
-  const a = fresh(); a.setGrid(-1000); a.run(1); // exporting 1 kW
-  const b = fresh(); b.state.i = 2.0; b.state.out = 2.0; b.state.out1 = 2.0; b.state.applied = 2.0;
+  const a = fresh(); a.CONFIG.spKw = 0; a.setGrid(-1000); a.run(1); // exporting 1 kW
+  const b = fresh(); b.CONFIG.spKw = 0; b.state.i = 2.0; b.state.out = 2.0; b.state.out1 = 2.0; b.state.applied = 2.0;
   b.setGrid(1000); b.run(1);                    // importing 1 kW from 2 kW diverted
   near(a.state.out, a.CONFIG.kp * 1 + a.CONFIG.ki * 1, 1e-9, "export step");
   near(b.state.out, 2.0 - b.CONFIG.kpImport * 1 - b.CONFIG.kiImport * 1, 1e-9, "import step");
+});
+
+// The grid swings ~±150 W every ~2.5 s whatever the diverter does; export earns
+// nothing and import costs, so the loop aims slightly on the export side.
+test("export bias: a steady surplus settles 50 W on the export side", function () {
+  const L = loadLoop(false, 2.4);
+  assert.equal(L.em.CONFIG.spKw, -0.05);
+  L.step(300);
+  near(settled(L, 120).mean, -0.05, 0.03, "grid mean kW");
 });

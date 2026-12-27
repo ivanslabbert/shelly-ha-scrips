@@ -28,7 +28,11 @@
 let CONFIG = {
   meter: "em1:0",  // grid CT; act_power in W, +import / -export
   scale: 1.0,      // -1 flips CT polarity
-  spKw: 0.0,       // target grid kW (0.1 = keep ~100 W import margin)
+  // Target grid kW (negative = export). The grid swings about ±150 W every
+  // ~2.5 s regardless of the diverter (inverter or appliance, too fast to
+  // cancel). Export earns nothing and import costs, so aim 50 W low: the
+  // swing's import drops from ~55 W to ~30 W for ~50 W less diverted.
+  spKw: -0.05,
 
   // Tuned 2026-12-26 on a recorded partly-cloudy morning (replayed through a
   // loop model that reproduced the measured losses): settles a step in ~12 s
