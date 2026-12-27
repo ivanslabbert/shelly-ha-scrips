@@ -14,8 +14,8 @@
 // Control: several demands, the GREATEST wins (u = max):
 //   uDiv     wanted diversion kW from the EM, as % of connected element kW
 //   uTemp    P controller on the tank temperature around the SCHEDULED minimum
-//            g1_min (10 °C 22:00-04:00, 50 °C 04:00-10:00 and 20:00-22:00,
-//            55 °C 10:00-20:00), with a static-loss feed-forward u0 so it
+//            g1_min (10 °C 22:00-04:00, 50 °C 04:00-12:00 and 20:00-22:00,
+//            55 °C 12:00-20:00), with a static-loss feed-forward u0 so it
 //            settles exactly AT the setpoint:
 //            u = u0(SP) + (SP - T)/bandC*100; u0 = loss(SP)/g1Kw
 //   past     100 % in the afternoon if the tank has not reached 60 °C for 7 days
@@ -72,8 +72,8 @@ let CONFIG = {
     sensor: "temperature:100", // DS18B20 on the hot outlet pipe
     // g1_min schedule [fromMinuteOfDay, °C], ascending, from 00:00. Applies
     // inside the grid-heating window (win). Unknown clock -> the highest.
-    sched: [[0, 10], [240, 50], [600, 55], [1200, 50], [1320, 10]],
-    // 22:00-04:00 10, 04:00 50, 10:00 55, 20:00 50
+    sched: [[0, 10], [240, 50], [720, 55], [1200, 50], [1320, 10]],
+    // 22:00-04:00 10, 04:00 50, 12:00 55, 20:00 50
     bandC: 2,  // P band: 100 % at ~SP - bandC, 0 % just above SP (SP + bandC*u0)
     hystC: 2,  // model fallback: boot estimate SP - hystC - 0.5 (no sensor)
     maxC: 65,     // HARD MAXIMUM: all heating stops at or above this ...

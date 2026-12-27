@@ -17,8 +17,8 @@ dimmer's current cap is the backstop if both are ever on.
 ## Heating scenarios
 
 Terms:
-- `g1_min` is the dimmer's scheduled minimum (`sp`): 10 °C 22:00–04:00, 50 °C 04:00–10:00 and
-  20:00–22:00, 55 °C 10:00–20:00.
+- `g1_min` is the dimmer's scheduled minimum (`sp`): 10 °C 22:00–04:00, 50 °C 04:00–12:00 and
+  20:00–22:00, 55 °C 12:00–20:00.
 - `g1_max` is 65 °C and `g2_max` is 68 °C.
 
 | Mode | Connected | When |
