@@ -7,7 +7,7 @@ regulator.
 - Soaks up solar export by modulating the regulator (grid held at 0 kW). The flat geyser gets
   surplus first, see [geyser-controller](../geyser-controller/).
 - Keeps geyser 1 at a **scheduled minimum** (`g1_min`): **10 °C** 22:00–04:00, **50 °C**
-  04:00–10:00, **55 °C** 10:00–20:00, **50 °C** 20:00–22:00. It imports from the grid if it has to.
+  04:00–12:00, **55 °C** 12:00–20:00, **50 °C** 20:00–22:00. It imports from the grid if it has to.
 - Enforces a **hard 65 °C maximum**. Geyser 1's thermostat is set to **90 °C**, so this software limit
   is what stops the tank overheating on sunny days.
 - **Pasteurises** at 60 °C if the tank hasn't reached 60 °C in the past 7 days. Solar heating
@@ -96,7 +96,7 @@ and R is 18 Ω per element (`amps.*`).
 | 55 °C, UA 2.0 W/K | 70 W, 1.7 kWh/day | 2.2 % | 53.0 °C | 55.04 °C |
 
 The point where demand reaches 0 sits just above the setpoint (`SP + bandC × u0`). The tank settles
-at the setpoint because the output there exactly matches the loss. At 10:00 the jump from 50 to
+at the setpoint because the output there exactly matches the loss. At 12:00 the jump from 50 to
 55 °C takes about 28 min at full power, usually covered by solar.
 
 ### Tank temperature (sensor on the outlet fitting)

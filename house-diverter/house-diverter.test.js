@@ -78,14 +78,15 @@ test("tempDemand: P with loss feed-forward around the 55 °C day setpoint", func
   assert.equal(h.tempDemand(null, true), 0);
 });
 
-test("g1_min schedule: 10 °C 22:00-04:00, 50 °C 04:00-10:00 and 20:00-22:00, 55 °C 10:00-20:00", function () {
+test("g1_min schedule: 10 °C 22:00-04:00, 50 °C 04:00-12:00 and 20:00-22:00, 55 °C 12:00-20:00", function () {
   const h = fresh();
   const at = function (t) { h.setSys(t, T0, 0); h.readClock(); return h.setpoint(); };
   assert.equal(at("00:00"), 10);
   assert.equal(at("03:59"), 10);
   assert.equal(at("04:00"), 50);
-  assert.equal(at("09:59"), 50);
-  assert.equal(at("10:00"), 55);
+  assert.equal(at("10:00"), 50);
+  assert.equal(at("11:59"), 50);
+  assert.equal(at("12:00"), 55);
   assert.equal(at("19:59"), 55);
   assert.equal(at("20:00"), 50);
   assert.equal(at("21:59"), 50);
